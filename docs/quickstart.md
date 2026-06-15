@@ -66,6 +66,8 @@ cargo build -p aura-cli --release --features standalone-cli
 
 See the [CLI README](../crates/aura-cli/README.md) for the full feature set.
 
+> **Tip:** Running outside Docker against your own provider? `aura-cli init` generates a starter `config.toml` and `.env` for you. See [Generate a Starter Config with `aura-cli init`](init-guide.md).
+
 ## Customize Your Agent
 
 Edit `quickstart.toml` to change coordinator routing and worker behavior, add tools, or enable vector search.
