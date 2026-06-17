@@ -84,6 +84,11 @@ The error message when no config matches:
 
 `x-aura-model` is **not** part of the A2A spec — it is an Aura extension. Like all request headers, it is also forwarded to the agent's MCP connections via the `headers_from_request` mechanism.
 
+**Discovery caveat:** The agent card (`/.well-known/agent-card.json`) is always built from the default config. In a multi-config deployment, it advertises only the default agent's name and description. You can still select the other configs with `x-aura-model`, but their names and aliases are not discoverable from the card. The A2A spec has not yet settled how a single card should represent multiple agents:
+- https://github.com/a2aproject/A2A/issues/221
+- https://github.com/a2aproject/A2A/issues/178
+- https://github.com/a2aproject/A2A/discussions/166
+
 ## Testing with curl
 
 Assumes the server is running on `localhost:8080`.
