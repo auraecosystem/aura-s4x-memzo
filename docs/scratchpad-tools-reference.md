@@ -2,6 +2,8 @@
 
 Scratchpad intercepts large MCP tool outputs and writes them to disk so the LLM can explore them selectively instead of loading the entire payload into context. When a tool output exceeds the configured token threshold, Aura saves it to a scratchpad file and returns a pointer. The agent then navigates the content using eight read-only exploration tools.
 
+In orchestration mode, the same pointers also surface from `read_artifact` when a result artifact is too large to inline. See [Result Artifacts and `read_artifact`](#result-artifacts-and-read_artifact).
+
 ## Tool Overview
 
 | Tool | Purpose | Best For |
@@ -256,6 +258,19 @@ Each exploration tool checks its output against the context budget before return
 3. The agent sees this as a successful tool result and can retry with smaller parameters
 
 Each retry consumes a turn, which is why Aura increases `turn_depth` when scratchpad is active (`turn_depth_bonus` config option).
+
+## Result Artifacts and `read_artifact`
+
+In orchestration mode, large task results are written to artifact files under `{memory_dir}/{run_id}/artifacts/` instead of being passed inline between agents. A worker loads one back with the `read_artifact` tool, which applies the same budget rules as the exploration tools above:
+
+- An artifact that fits the context budget is returned inline and recorded against the budget.
+- An artifact that exceeds the limit comes back as a scratchpad pointer. This is the same kind of pointer that output interception produces, and the worker explores it in place with `head`, `grep`, `slice`, and the other read tools.
+
+An oversized artifact is read directly from the artifacts directory. It is never copied into the scratchpad. The pointer's `file=` token is a relative path into that directory, for example `artifacts/task-0-research-iter-1-result.txt`, that you pass straight to the read tools.
+
+To read an artifact from an earlier run in the same session, supply the optional `run_id` parameter. Oversized cross-run artifacts also return a pointer.
+
+The coordinator has no scratchpad, so its `read_artifact` always returns the full artifact content inline.
 
 ## Workflow Example
 
