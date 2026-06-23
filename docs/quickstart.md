@@ -50,18 +50,22 @@ It renders the coordinator's plan and worker activity as the response streams.
 
 ### Build the CLI from source
 
-Prefer to build locally instead of using the bundled binary? Connect to the quickstart server:
+Want to build locally instead of using the bundled binary? A single default build supports both backends. Standalone support is included, with no extra build flags:
 
 ```bash
 cargo build -p aura-cli --release
-./target/release/aura-cli
 ```
 
-The CLI also supports a **standalone mode** that runs agents in-process from a TOML config — no server needed:
+To connect to the quickstart server, pass its address with `--api-url`:
 
 ```bash
-cargo build -p aura-cli --release --features standalone-cli
-./target/release/aura-cli --standalone --config quickstart.toml
+./target/release/aura-cli --api-url http://localhost:8080
+```
+
+The CLI also runs in **standalone mode**, which builds agents in-process from a TOML config with no server needed. Standalone is the default whenever `--api-url` is unset, so point the CLI at the quickstart config:
+
+```bash
+./target/release/aura-cli --config quickstart.toml
 ```
 
 See the [CLI README](../crates/aura-cli/README.md) for the full feature set.
