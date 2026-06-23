@@ -84,6 +84,52 @@ The error message when no config matches:
 
 `x-aura-model` is **not** part of the A2A spec — it is an Aura extension. Like all request headers, it is also forwarded to the agent's MCP connections via the `headers_from_request` mechanism.
 
+## Investigations from Mezmo Platform
+
+The Mezmo Platform can start an Aura investigation directly from a pipeline alert or a notification channel. When a pipeline alert fires or a notification channel routes an event, the Mezmo pipeline service sends an A2A message to Aura's `/a2a/v1/message:send` endpoint. Aura handles the request like any other A2A message. It selects the target agent from the `x-aura-model` header, joins the message parts into the agent's command, and returns a task in `Working` state. This is an inbound integration: the pipeline service is the A2A client, and Aura is the agent it calls.
+
+### Request headers
+
+The pipeline service sends the following headers with each investigation request:
+
+| Header | Value | Purpose |
+|--------|-------|---------|
+| `Content-Type` | `application/json` | Standard JSON content type |
+| `A2A-Version` | `1.0` | A2A protocol version |
+| `x-auth-access-type` | `pipeline` | Identifies the caller as the pipeline service |
+| `x-auth-subject-id` | `<pipeline id>` | The pipeline that triggered the investigation |
+| `x-auth-account-short-id` | `<account short id>` | The Mezmo account that owns the pipeline |
+| `x-aura-model` | `<model name>` | Selects the investigation agent (see [Model selection](#model-selection-x-aura-model)) |
+
+The pipeline service sets `x-aura-model` to the configured investigation model, which defaults to `Internal AURA Investigation`. Load a config whose `agent.alias` (or `agent.name`) matches that value so the request resolves to the agent you want to handle investigations. The `x-auth-*` headers carry caller identity. Like all A2A request headers, they are forwarded to the agent's MCP connections via `headers_from_request`, so MCP tools can scope their work to the calling account and pipeline.
+
+### Message parts
+
+The pipeline service sends two text parts. The first holds the investigation instructions written by the alert or channel author. The second holds a JSON `alert_information` object that describes what triggered the investigation. Aura's executor joins all text parts with newlines into a single command string, so the agent receives the instructions followed by the encoded alert context.
+
+```jsonc
+{
+  "message": {
+    "messageId": "<uuid>",
+    "role": "ROLE_USER",
+    "parts": [
+      { "text": "<investigation instructions>" },
+      { "text": "<encoded alert_information JSON>" }
+    ]
+  }
+}
+```
+
+The `alert_information` object carries the context for the investigation:
+
+| Field | Description |
+|-------|-------------|
+| `trigger_source` | What started the investigation: `Pipeline Alert: <name>` or `Notification Channel: <name>` |
+| `linked_alert_id` | The ID of the pipeline alert or notification channel |
+| `evidence_refs` | Alert details. For a pipeline alert this includes `alert_type` and `conditional`; for a notification channel it is empty |
+
+This support shipped in Mezmo Platform pipeline service `v5.0.0`.
+
 ## Testing with curl
 
 Assumes the server is running on `localhost:8080`.
