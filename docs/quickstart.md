@@ -38,6 +38,8 @@ It renders the coordinator's plan and worker activity as the response streams.
 
 > **Tip:** Check startup progress with `docker compose logs -f aura`.
 
+> **First-run telemetry notice:** The first time you launch the interactive CLI, it shows a one-time notice that it collects anonymous, opt-out usage telemetry. Nothing is sent until you send your first message. You can opt out at any time with `/telemetry disable` or by setting `DO_NOT_TRACK=1`. See [Telemetry & Privacy](telemetry.md) for what is and isn't collected, the kill switches, and how to audit the local event log.
+
 ### Or use a browser
 
 | Service | URL | Description |
