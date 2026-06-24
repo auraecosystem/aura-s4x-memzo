@@ -124,7 +124,7 @@ The `alert_information` object carries the context for the investigation:
 
 | Field | Description |
 |-------|-------------|
-| `trigger_source` | What started the investigation: `Pipeline Alert: <name>` or `Notification Channel: <name>` |
+| `trigger_source` | What started the investigation: `Pipeline Alert: <name>` or `Notification Channel: <title>`, where `<title>` is the notification channel's human-readable title |
 | `linked_alert_id` | The ID of the pipeline alert or notification channel |
 | `evidence_refs` | Alert details. For a pipeline alert this includes `alert_type` and `conditional`; for a notification channel it is empty |
 
