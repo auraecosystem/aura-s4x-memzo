@@ -47,6 +47,35 @@ The default build includes standalone support. You only need the `--standalone` 
 
 Both backends share the same SSE event parser. All CLI features work identically regardless of backend.
 
+## Startup Banner
+
+When you launch the REPL, the CLI prints a welcome banner: ASCII art followed by a status line that shows which version you're running and what it's connected to.
+
+The status line reads:
+
+```
+aura-cli v<version> · <server>
+```
+
+`<server>` depends on the backend:
+
+- **Standalone mode** shows `standalone`, since the agent runs in-process with no remote server.
+- **HTTP mode** shows the server's base URL. When the server is reachable and recent enough to report its version, that version is appended, for example `http://localhost:8080 (server v1.30.0)`.
+
+In HTTP mode, the CLI fetches the server version on a best-effort basis. It calls the server's `/health` endpoint with a short 1.5s timeout and reads the `aura_version` field. If the server is unreachable, slow, or too old to report `aura_version`, the banner falls back to just the base URL, so startup never stalls waiting on a server. The CLI computes the status line once at launch and reuses it when you run `/clear` or `/resume`.
+
+### Customizing the Banner
+
+The banner content comes from a `.welcome` file. The CLI loads `.welcome` from the current directory if present, otherwise from `~/.aura/.welcome`. On first run, it seeds `~/.aura/.welcome` and `~/.aura/.welcome.no-color-codes` from the built-in templates, so you can edit those files to customize the banner.
+
+Inside a `.welcome` file, the CLI interpolates `{{KEY}}` tokens:
+
+- `{{AURA_STATUS}}` resolves to the status line described above (`aura-cli v<version> · <server>`).
+- Any other valid environment-variable name (alphanumeric plus underscore) resolves to that variable's value. Unset variables become empty strings.
+- Patterns that aren't valid environment-variable names are kept literally, as is an unclosed `{{`.
+
+> The legacy `{{PWD}}` token, which older seeded `.welcome` files used to print the working directory, is automatically migrated to `{{AURA_STATUS}}` at render time. Existing files switch to the status line with no manual edit.
+
 ## Configuration
 
 ### Environment Variables
