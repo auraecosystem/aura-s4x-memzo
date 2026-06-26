@@ -96,9 +96,10 @@ arguments/results are recorded as span attributes, truncated to
 ### Agent turn input
 
 Each `agent.turn` span carries the turn prompt sent to the model. The exporter
-decodes that prompt into Phoenix's **Input** field (`input.value`). On LLM spans
-it also decodes into the **Input Messages** view (`llm.input_messages.*`) when
-the turn does not already supply structured `gen_ai.input.messages`.
+decodes that prompt into Phoenix's **Input** field (`input.value`). On LLM
+spans, it also backfills the **Input Messages** view (`llm.input_messages.*`)
+from the prompt when the turn supplies no structured `gen_ai.input.messages`, or
+supplies ones that cannot be parsed.
 
 Decoding unwraps up to two levels of JSON string escaping and parses Rig-style
 content-parts arrays (`[{"type":"text","text":"..."}]`), so prompts render as
