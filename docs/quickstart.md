@@ -31,7 +31,7 @@ AURA boots in orchestrator mode: a coordinator routes each request — answering
 The [AURA CLI](../crates/aura-cli/README.md) ships in the same Docker image and connects to the in-container server automatically. Exec into the running container:
 
 ```bash
-docker exec -it aura ./aura-cli
+docker exec -it aura ./aura-cli --api-url http://localhost:8080
 ```
 
 It renders the coordinator's plan and worker activity as the response streams.
@@ -50,11 +50,11 @@ It renders the coordinator's plan and worker activity as the response streams.
 
 ### Build the CLI from source
 
-Prefer to build locally instead of using the bundled binary? Connect to the quickstart server:
+Prefer to build locally instead of using the bundled binary? Connect to the quickstart server with `--api-url`:
 
 ```bash
 cargo build -p aura-cli --release
-./target/release/aura-cli
+./target/release/aura-cli --api-url http://localhost:8080
 ```
 
 The CLI defaults to **standalone mode** — it runs agents in-process from a TOML config, no server needed:
