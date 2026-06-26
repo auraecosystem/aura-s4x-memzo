@@ -93,6 +93,20 @@ When `OTEL_RECORD_CONTENT=true`, prompt/completion text and tool
 arguments/results are recorded as span attributes, truncated to
 `OTEL_CONTENT_MAX_LENGTH` (default 1000 bytes, rounded to a UTF-8 boundary).
 
+### Agent turn input
+
+Each `agent.turn` span carries the turn prompt sent to the model. The exporter
+decodes that prompt into Phoenix's **Input** field (`input.value`). On LLM spans
+it also decodes into the **Input Messages** view (`llm.input_messages.*`) when
+the turn does not already supply structured `gen_ai.input.messages`.
+
+Decoding unwraps up to two levels of JSON string escaping and parses Rig-style
+content-parts arrays (`[{"type":"text","text":"..."}]`), so prompts render as
+readable text instead of raw escaped JSON. This applies to the single-agent
+`agent.turn` span and to the `agent.turn` span nested under each
+`orchestration.worker`. Worker prompts previously rendered as double-escaped
+JSON.
+
 ## Known limitations
 
 - **Tool error propagation**: Tool errors are only recorded on the
