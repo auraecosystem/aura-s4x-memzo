@@ -131,6 +131,22 @@ url = "http://host.docker.internal:9000/mcp"
 
 Use `host.docker.internal` to reach services running on your host machine.
 
+#### Connect to a hosted MCP server
+
+Many MCP servers are hosted remotely and require authentication. Point `url` at the server's HTTPS endpoint and add a `[mcp.servers.<name>.headers]` block with the credentials it expects. Resolve secrets from the environment with `{{ env.VAR }}` instead of hardcoding them. This keeps the same config working across environments and keeps tokens out of version control.
+
+```toml
+[mcp.servers.xquik]
+transport = "http_streamable"
+url = "https://xquik.com/mcp"
+description = "X data search, account lookup, and public post analysis"
+
+[mcp.servers.xquik.headers]
+Authorization = "Bearer {{ env.XQUIK_API_KEY | default: '' }}"
+```
+
+This is the static-header pattern: every request to the server carries the same credentials. To forward a per-user token from the incoming chat request instead, so each caller authenticates as themselves, use `headers_from_request`. See [`examples/reference.toml`](../examples/reference.toml) for both patterns, and [`examples/complete/x-intelligence.toml`](../examples/complete/x-intelligence.toml) for a complete remote-MCP agent that connects to a hosted endpoint with a Bearer token.
+
 Then scope the tools per worker: set `mcp_filter` on each worker that should use them (see [Customize orchestration](#customize-orchestration)). A worker with no `mcp_filter` receives **all** MCP tools, so set it explicitly on every tool-using worker and keep tool-free workers (like the default `writer`) on a non-matching pattern.
 
 ### Add vector search
