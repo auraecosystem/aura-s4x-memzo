@@ -259,6 +259,19 @@ Each exploration tool checks its output against the context budget before return
 
 Each retry consumes a turn, which is why Aura increases `turn_depth` when scratchpad is active (`turn_depth_bonus` config option).
 
+## Token Counting
+
+Both the interception thresholds and the budget checks are measured in tokens. The count is provider-aware, so it reflects how each model actually tokenizes text. Aura picks the counter from the agent's configured provider and model:
+
+- **OpenAI**: exact tokenization with tiktoken-rs (`o200k_base` for GPT-5, GPT-4o, and o-series models, `cl100k_base` for older models).
+- **Gemini**: exact local counting with an embedded Gemma 3 SentencePiece model. This matches Google's official SDK and makes no network calls. An unrecognized Gemini model id falls back to a current Gemini model instead of failing.
+- **Anthropic and Bedrock-hosted Claude**: a calibrated approximation (`cl100k_base` scaled by `1.1`), because Claude ships no public tokenizer. The result is an estimate, not an exact count.
+- **Everything else**: `o200k_base` as a conservative fallback. This covers Ollama, OpenRouter, non-Claude Bedrock models, and unrecognized providers.
+
+On Bedrock, only Claude model ids route to the Claude approximation. Other Bedrock-hosted models use the fallback.
+
+Counts come from real tokenization rather than character heuristics, so the `min_tokens` threshold you set for a tool corresponds closely to the model's own token accounting.
+
 ## Result Artifacts and `read_artifact`
 
 In orchestration mode, large task results are written to artifact files under `{memory_dir}/{run_id}/artifacts/` instead of being passed inline between agents. A worker loads one back with the `read_artifact` tool, which applies the same budget rules as the exploration tools above:
