@@ -598,6 +598,8 @@ Fires before the post-execute coordinator call. Bookends with `iteration_complet
 
 Note: Workers that use scratchpad emit `aura.scratchpad_usage` when they finish — see the [Custom Events](#event-types) section above. This is a base `aura.*` event (not orchestration-specific) so the same event fires for single-agent deployments and workers alike.
 
+Note: Each agent also emits `aura.context_usage` when it finishes (one per worker, plus one for the coordinator), reporting that agent's own context-window occupancy from its final turn. By contrast, `aura.usage` fires once for the whole request as a single cumulative billed-token total. Both are base `aura.*` events (see the [Custom Events](#event-types) section above), so `aura.context_usage` also fires for single-agent deployments, where exactly one is emitted with `agent_id: "main"`.
+
 ### Orchestration Correlation
 
 | Correlation | Events | Field |
