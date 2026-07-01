@@ -1,5 +1,66 @@
 ## Changelog
 
+## [1.30.4](https://github.com/mezmo/aura/compare/v1.30.3...v1.30.4) (2026-06-26)
+
+
+### Bug Fixes
+
+* **orchestration**: remove worker prompt scope leakage [18258aa](https://github.com/mezmo/aura/commit/18258aa0e3e6211043f8fe67d4bd3b619862d3d7) - Justin Gross [#215](https://github.com/mezmo/aura/issues/215) [#216](https://github.com/mezmo/aura/issues/216)
+
+## [1.30.3](https://github.com/mezmo/aura/compare/v1.30.2...v1.30.3) (2026-06-26)
+
+
+### Bug Fixes
+
+* **otel**: decode agent turn prompts [1ab3f6a](https://github.com/mezmo/aura/commit/1ab3f6a98fc8c96ec6d8aacedb3cf0a71cc6da8d) - Mike Shearer [#273](https://github.com/mezmo/aura/issues/273)
+
+## [1.30.2](https://github.com/mezmo/aura/compare/v1.30.1...v1.30.2) (2026-06-26)
+
+
+### Bug Fixes
+
+* **feature**: feature builds needs to work [ada4cf8](https://github.com/mezmo/aura/commit/ada4cf8ae5be2b463ba0182addce16fa9f467932) - Phil Ciampini
+
+## [1.30.1](https://github.com/mezmo/aura/compare/v1.30.0...v1.30.1) (2026-06-26)
+
+
+### Bug Fixes
+
+* quickstart instructions [861023d](https://github.com/mezmo/aura/commit/861023d319d3ffc0706a89b1fa5c7e9bf12aec1d) - Gregory Janco [#288](https://github.com/mezmo/aura/issues/288)
+
+# [1.30.0](https://github.com/mezmo/aura/compare/v1.29.0...v1.30.0) (2026-06-25)
+
+
+### Features
+
+* **gh-templates**: add bug and feature issue templates [10b3c3c](https://github.com/mezmo/aura/commit/10b3c3c53f0e86cd7bb0b4921159da14bf06cd38) - Justin Gross [#templates](https://github.com/mezmo/aura/issues/templates) [#139](https://github.com/mezmo/aura/issues/139)
+
+# [1.29.0](https://github.com/mezmo/aura/compare/v1.28.0...v1.29.0) (2026-06-25)
+
+
+### Features
+
+* **agent**: ability to hide agent [a042ad2](https://github.com/mezmo/aura/commit/a042ad2b6c586e3661c635dc0f5a91790a546ebe) - Dominic McAllister [#280](https://github.com/mezmo/aura/issues/280)
+
+# [1.28.0](https://github.com/mezmo/aura/compare/v1.27.0...v1.28.0) (2026-06-24)
+
+
+### Bug Fixes
+
+* **cli**: make --standalone and --api-url mutually exclusive [249201e](https://github.com/mezmo/aura/commit/249201e34595ab43adea0fe66ecb0848706cdb88) - Tony Rogers [#268](https://github.com/mezmo/aura/issues/268)
+
+### Documentation
+
+* **cli**: update docs for standalone-as-default and add CI guard [a5d8dc9](https://github.com/mezmo/aura/commit/a5d8dc9ad61e57f89c89acb6821642be9e11e2b9) - Tony Rogers [#268](https://github.com/mezmo/aura/issues/268)
+
+### Features
+
+* **cli**: default to standalone mode when --api-url is absent [170d957](https://github.com/mezmo/aura/commit/170d9572c94e409eb6cabe5881c003bdc701919e) - Tony Rogers [#268](https://github.com/mezmo/aura/issues/268)
+
+### Style
+
+* **cli**: fix rustfmt chain indentation in cli.rs [b930960](https://github.com/mezmo/aura/commit/b9309609cca5b7e7abc4ad02756356891e6d79a6) - Tony Rogers [#268](https://github.com/mezmo/aura/issues/268)
+
 # [1.27.0](https://github.com/mezmo/aura/compare/v1.26.2...v1.27.0) (2026-06-23)
 
 

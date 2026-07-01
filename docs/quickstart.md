@@ -31,7 +31,7 @@ AURA boots in orchestrator mode: a coordinator routes each request — answering
 The [AURA CLI](../crates/aura-cli/README.md) ships in the same Docker image and connects to the in-container server automatically. Exec into the running container:
 
 ```bash
-docker exec -it aura ./aura-cli
+docker exec -it aura ./aura
 ```
 
 It renders the coordinator's plan and worker activity as the response streams.
@@ -59,13 +59,13 @@ cargo build -p aura-cli --release
 To connect to the quickstart server, pass its address with `--api-url`:
 
 ```bash
-./target/release/aura-cli --api-url http://localhost:8080
+./target/release/aura --api-url http://localhost:8080
 ```
 
 The CLI also runs in **standalone mode**, which builds agents in-process from a TOML config with no server needed. Standalone is the default whenever `--api-url` is unset, so point the CLI at the quickstart config:
 
 ```bash
-./target/release/aura-cli --config quickstart.toml
+./target/release/aura --config quickstart.toml
 ```
 
 See the [CLI README](../crates/aura-cli/README.md) for the full feature set.
@@ -175,6 +175,21 @@ Restart with `docker compose up -d`. Clients that support model selection (Libre
 > appropriate keys to your `.env` — they're automatically loaded into the container
 > via `env_file`. See `.env.example` for the full list.
 
+#### Hide an agent from discovery
+
+Set `hidden = true` in an agent's `[agent]` block to keep it out of discovery listings. AURA omits a hidden agent from the `GET /v1/models` response and from the CLI's `/model` list, so it won't appear in client model pickers. The agent stays fully usable. Any caller that already knows its name or alias can still select it by sending that value as the `model` field. This helps when an agent isn't ready yet, or when you want only known callers to invoke it during development/testing/production.
+
+```toml
+[agent]
+name = "hidden agent"
+hidden = true
+system_prompt = "You are a hidden agent that does not show up in listings, but still invokable by known callers."
+```
+
+The `hidden` field defaults to `false`. It accepts either a TOML boolean (`true` or `false`) or the quoted strings `"true"` and `"false"`. The quoted form is convenient when a templating tool such as Helm renders the value as a string.
+
+> **Note:** If you load only a single hidden agent, both `GET /v1/models` and the CLI `/model` list come back empty even though the agent is still the active, invocable default.
+
 ### Customize orchestration
 
 `quickstart.toml` ships with orchestration enabled: a coordinator and two tool-free workers (`researcher` and `writer`) that reason with the LLM alone. The coordinator's routing is controlled by the `[orchestration]` block:
@@ -238,7 +253,7 @@ Once the basic quickstart is running, try these more advanced setups:
 ```mermaid
 graph TD
     Browser -->|":3080"| LibreChat
-    Terminal -->|"docker exec"| CLI["aura-cli"]
+    Terminal -->|"docker exec"| CLI["aura"]
     LibreChat <-->|"/v1/chat/completions"| AURA
     CLI <-->|"/v1/chat/completions"| AURA
     AURA -->|"OTel gRPC :4317"| Phoenix
@@ -256,7 +271,7 @@ graph TD
     end
 ```
 
-- **aura-cli** runs inside the AURA container (`docker exec`) and talks to the same OpenAI-compatible `/v1/chat/completions` endpoint, rendering coordinator and worker events as they stream.
+- **aura** runs inside the AURA container (`docker exec`) and talks to the same OpenAI-compatible `/v1/chat/completions` endpoint, rendering coordinator and worker events as they stream.
 - **LibreChat** sends chat requests to AURA's OpenAI-compatible `/v1/chat/completions` endpoint. MongoDB is used by LibreChat internally for user accounts and conversation history — AURA does not use it.
 - **AURA** runs the coordinator that routes each request, dispatches workers, executes MCP tools, calls the configured LLM provider, and streams responses back.
 - **Phoenix** receives OpenTelemetry traces from AURA so you can inspect every coordinator and worker step.
