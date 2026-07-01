@@ -64,6 +64,23 @@ aura-cli v<version> · <server>
 
 In HTTP mode, the CLI fetches the server version on a best-effort basis. It calls the server's `/health` endpoint with a short 1.5s timeout and reads the `aura_version` field. If the server is unreachable, slow, or too old to report `aura_version`, the banner falls back to just the base URL, so startup never stalls waiting on a server. The CLI computes the status line once at launch and reuses it when you run `/clear` or `/resume`.
 
+### Workers
+
+When the active agent runs in orchestration mode, the banner also lists that agent's workers and their descriptions under a **Workers** heading. This lets you see the specialists a request can be routed to before you type anything. Both backends populate the list. Standalone mode reads the loaded TOML configs directly, and HTTP mode reads the `workers` field from the server's `/v1/models` response.
+
+```
+Workers
+  • arithmetic — Aggregates results across the fan-out and produces a
+                 single reconciled summary for the coordinator
+  • planner — Decomposes the task into a DAG (gpt-4o-mini)
+```
+
+Workers are listed by name. A worker that overrides the coordinator's `[agent.llm]` model is annotated with the model it runs, shown in parentheses after its description, for example `(gpt-4o-mini)`. A worker that inherits `[agent.llm]` shows no annotation. Descriptions that are too wide for the terminal wrap onto continuation lines that hang-indent under the description text.
+
+The banner shows the workers for the model you selected. When no model is selected, it falls back to the backend's default model. On a single-config server that routes any request to its one agent, the banner shows that agent's workers. A configuration with no workers, or an agent that isn't running orchestration, shows no Workers block.
+
+In HTTP mode, the CLI fetches the worker list best-effort on a short timeout, so a slow or unreachable server never stalls REPL launch. When the fetch doesn't return in time, the banner simply omits the Workers block.
+
 ### Customizing the Banner
 
 The banner content comes from a `.welcome` file. The CLI loads `.welcome` from the current directory if present, otherwise from `~/.aura/.welcome`. On first run, it seeds `~/.aura/.welcome` and `~/.aura/.welcome.no-color-codes` from the built-in templates, so you can edit those files to customize the banner.
