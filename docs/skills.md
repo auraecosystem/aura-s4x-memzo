@@ -22,17 +22,7 @@ system_prompt = "You are a helpful assistant."
 source = "./skills"
 ```
 
-The `source` path can be absolute or relative to the config file's directory; relative paths resolve against the config file's directory the same way whether you run the web server, the standalone CLI, or the A2A endpoint. Aura scans each source directory for subdirectories containing a `SKILL.md` file.
-
-### Environment fallback
-
-If you don't configure any skill sources, Aura checks the `AURA_SKILLS_DIR` environment variable:
-
-```bash
-export AURA_SKILLS_DIR=/app/skills
-```
-
-The Docker image sets this to `/app/skills` by default.
+The `source` path can be absolute or relative to the process's current working directory. Relative paths resolve from the working directory the same way whether you run the web server, the standalone CLI, or the A2A endpoint. `CONFIG_PATH` and `--config` only locate the TOML file. They don't change how the paths inside it resolve. Aura scans each source directory for subdirectories that contain a `SKILL.md` file.
 
 ## SKILL.md format
 
