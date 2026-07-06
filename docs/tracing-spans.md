@@ -57,11 +57,16 @@ agent.stream (AGENT, ROOT)
 |------|-----------|
 | `orchestration` | `orchestration.goal`, `orchestration.max_iterations`, `orchestration.routing` (direct/clarification/orchestrated) |
 | `orchestration.planning` | `orchestration.phase` |
-| `orchestration.iteration` | `orchestration.iteration`, `orchestration.task_count`, `orchestration.quality_score`, `orchestration.will_replan` |
+| `orchestration.iteration` | `orchestration.iteration`, `orchestration.task_count`, `orchestration.post_execute_decision`, `orchestration.decision_latency_seconds`, `orchestration.planning_ms`, `orchestration.execution_ms`, `orchestration.task_compute_ms`, `orchestration.tool_ms` |
 | `orchestration.worker` | `orchestration.task_id`, `orchestration.worker`, `orchestration.task` |
 
 Token usage (`llm.token_count.*`) is recorded on all orchestration phase
 spans (planning, worker).
+
+The four `orchestration.*_ms` attributes on `orchestration.iteration` record
+per-iteration phase timings (planning, execution, task compute, and tool
+durations) in milliseconds. See the [phase timing fields](streaming-api-guide.md)
+in the streaming API guide for what each one measures.
 
 ## OpenInference span kinds
 
