@@ -90,6 +90,16 @@ LLM_MODEL=claude-sonnet-4-20250514
 LLM_API_KEY=sk-ant-...
 ```
 
+> **Note:** Anthropic's API requires a `max_tokens` value on every request, and there's no `.env` variable for it. Set it directly in the `[agent.llm]` block of `quickstart.toml`. The coordinator and every worker inherit `[agent.llm]`, so a single `max_tokens` there also covers orchestrator mode. Without it, requests fail immediately with the error `` `max_tokens` must be set for Anthropic ``.
+>
+> ```toml
+> [agent.llm]
+> provider = "{{ env.LLM_PROVIDER }}"
+> api_key = "{{ env.LLM_API_KEY }}"
+> model = "{{ env.LLM_MODEL }}"
+> max_tokens = 8192
+> ```
+
 **Ollama** (local, no API key):
 
 ```bash
