@@ -100,6 +100,39 @@ Tool call blocked by human approval denial: maintenance window not open. Do not 
 The worker sees that message and can explain the denial to the user. The MCP tool
 itself is not called.
 
+## Single-agent gate
+
+Config gates also apply to a single agent. With no `[orchestration]` table, add
+`[hitl]` and `[hitl.route]` the same way. Aura composes the gate when the agent
+is built and gates the agent's own matching tool calls.
+
+```toml
+[agent]
+name = "SRE Assistant"
+system_prompt = "Help operators run Kubernetes tasks safely."
+
+[agent.llm]
+provider = "openai"
+api_key = "{{ env.OPENAI_API_KEY }}"
+model = "gpt-5.2"
+
+[mcp.servers.k8s]
+transport = "http_streamable"
+url = "http://k8s-mcp:8080/mcp"
+
+[hitl]
+require_approval = ["k8s_apply_*", "restart_*", "delete_*"]
+
+[hitl.route]
+mode = "webhook"
+url = "https://approvals.example.com/aura"
+timeout_secs = 300
+```
+
+The webhook request carries `scope.kind = "single"` instead of `worker`.
+Conversational routing works the same way in single-agent mode: the AURA CLI in
+HTTP mode renders the prompt and posts the decision back.
+
 ## Webhook request
 
 Aura sends a JSON request to the configured webhook URL. The request uses a flat
@@ -208,6 +241,9 @@ mode = "conversational"
 timeout_secs = 120
 ```
 
+`timeout_secs` defaults to `60` for conversational routes. If no decision
+arrives before the timeout, the tool does not run.
+
 The chat request must set `stream=true`. Aura rejects non-streaming requests for
 conversational HITL because there is no channel for the pending approval prompt.
 
@@ -224,8 +260,33 @@ POST /v1/approvals/{decision_id}
 
 The AURA CLI supports this flow in HTTP mode. It renders
 `aura.approval_pending`, prompts for approve/deny, and POSTs the decision back to
-the server. One-shot CLI mode fails loud instead of prompting because it has no
-interactive approval surface.
+the server. In standalone mode the CLI resolves the decision in-process instead
+of posting to `/v1/approvals/{decision_id}`. One-shot CLI mode fails loud instead
+of prompting because it has no interactive approval surface.
+
+Under orchestration, keep the route's `timeout_secs` shorter than
+`[orchestration.timeouts].per_call_timeout_secs`. Aura warns at config load when
+it is not. The per-call timeout can fire first and kill a parked approval,
+surfacing a misleading provider-timeout error instead of an approval timeout.
+
+## Agent-requested approval
+
+An agent can also ask for approval on its own by calling the built-in
+`request_approval` tool. Use this when the agent, rather than a fixed glob,
+should decide that an action needs a human. The tool dispatches through the same
+`[hitl.route]` and emits the same lifecycle events; on the wire its `origin.kind`
+is `agent_requested` rather than `config_gate`.
+
+| Argument | Required | Meaning |
+|----------|----------|---------|
+| `action_description` | yes | What the agent wants to do. |
+| `risk_rationale` | yes | Why the action needs human approval. |
+| `context` | no | Optional structured metadata for the reviewer. |
+
+A denial comes back to the model as policy feedback it can reason about, while a
+timeout, cancellation, or channel failure comes back as a tool error. The
+`request_approval` tool is never matched by `require_approval`, so the agent can
+always ask for approval without the gate firing on the request itself.
 
 ## Webhook manual smoke test
 
