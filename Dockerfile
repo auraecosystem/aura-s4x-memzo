@@ -2,6 +2,13 @@
 ### 000 Rust
 FROM rust:1.95 AS core
 
+# Native build deps for crates that compile C/C++ from source. sentencepiece-sys
+# (pulled in via gemini-tokenizer) builds its C++ library with cmake, so cmake
+# and a C++ compiler are required on top of the base C toolchain.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake g++ g++-aarch64-linux-gnu \
+  && rm -rf /var/lib/apt/lists/*
+
 ### 001 Runner
 FROM core AS runner
 
@@ -12,9 +19,17 @@ ENV PATH="${PATH}:/home/aura/.bin"
 WORKDIR /home/aura
 
 RUN <<EOR
-  apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 curl nodejs npm
+  dpkg --add-architecture arm64
+  apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 curl nodejs npm \
+    libc6-dev-arm64-cross libssl-dev:arm64
   rm -rf /var/lib/apt/lists/*
 EOR
+
+# Install pinned MCP test fixture for STDIO integration tests.
+# Verified at build time; tests invoke `mcp-server-everything` directly.
+RUN npm install -g @modelcontextprotocol/server-everything@2026.1.26 \
+  && command -v mcp-server-everything
 
 USER 1000
 
@@ -42,7 +57,7 @@ RUN <<EOR
 EOR
 
 # 003: linting & testing
-FROM rust:1.95 AS release-lint-test
+FROM core AS release-lint-test
 
 WORKDIR /usr/src/app
 
@@ -76,7 +91,7 @@ COPY crates/ ./crates/
 RUN <<EOR
   cargo clean
   cargo build --release --bin aura-web-server
-  cargo build --release -p aura-cli --bin aura-cli
+  cargo build --release -p aura-cli --bin aura
 EOR
 
 # 005: release - Runtime stage with newer glibc
@@ -90,13 +105,13 @@ RUN <<EOR
   useradd -r -s /bin/false appuser
 EOR
 
-# Create app directory and config directory
+# Create app directory, config directory, and skills directory
 WORKDIR /app
-RUN mkdir -p /app/config && chown -R appuser:appuser /app
+RUN mkdir -p /app/config /app/skills && chown -R appuser:appuser /app
 
 # Copy binaries from release-build stage
 COPY --from=release-build /usr/src/app/target/release/aura-web-server /app/
-COPY --from=release-build /usr/src/app/target/release/aura-cli /app/
+COPY --from=release-build /usr/src/app/target/release/aura /app/
 
 # Switch to app user
 USER appuser

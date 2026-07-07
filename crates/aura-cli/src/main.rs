@@ -16,16 +16,30 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // Validate --standalone + --config pairing when feature is enabled.
-    #[cfg(feature = "standalone-cli")]
-    aura_cli::cli::validate_standalone_args(&args);
+    // Subcommands run before any backend/REPL setup (and before the tokio
+    // runtime exists — init uses blocking HTTP for model discovery).
+    if let Some(aura_cli::cli::Command::Init(init_args)) = &args.command {
+        return aura_cli::init::run_init(init_args);
+    }
 
-    let mut config = AppConfig::load(&args)?;
+    // Load .env so a config's {{ env.* }} references resolve without manual
+    // exporting. CWD first, then the config file's directory (init writes
+    // .env next to the config). dotenvy never overwrites — shell exports and
+    // earlier .env entries win.
+    dotenvy::dotenv().ok();
+    #[cfg(feature = "standalone-cli")]
+    if let Some(cfg) = &args.agent_config
+        && let Some(dir) = std::path::Path::new(cfg).parent()
+    {
+        dotenvy::from_path(dir.join(".env")).ok();
+    }
 
     #[cfg(feature = "standalone-cli")]
-    let is_standalone = args.standalone;
+    let is_standalone = aura_cli::cli::resolve_standalone(&args);
     #[cfg(not(feature = "standalone-cli"))]
     let is_standalone = false;
+
+    let mut config = AppConfig::load(&args)?;
 
     // One process-wide tokio runtime, owned by `main` and threaded into
     // `Backend::from_config`, `run_oneshot`, and `run_repl`.
@@ -39,6 +53,24 @@ fn main() -> Result<()> {
         let _enter = rt.enter();
         aura_cli::logging::init(config.log_file.as_deref(), is_standalone)?;
     }
+
+    // Telemetry init runs inside the runtime so the background batch task
+    // can spawn cleanly. See `docs/telemetry.md` for the user-facing
+    // contract; the bootstrap helper centralises env-var resolution.
+    // `cli_session_started` is captured by `run_repl` once the session is
+    // Enabled (a recorded preference, or the first-message consent gate),
+    // never here — emitting during `Unknown` would be held/no-backfill,
+    // and it must not fire for one-shot `--query` at all.
+    let telemetry = {
+        let _enter = rt.enter();
+        let tcfg =
+            aura_telemetry::bootstrap::build_config_from_env_and_file(config.telemetry.as_ref());
+        tracing::info!(
+            "{}",
+            aura_telemetry::bootstrap::startup_log_line(&tcfg.state)
+        );
+        aura_telemetry::init(tcfg)
+    };
 
     // Make sure `~/.aura/cli.toml` exists and has a `style` line. First-run
     // users get a discoverable file with `style = "normal"` they can edit.
@@ -64,7 +96,7 @@ fn main() -> Result<()> {
     // `render_queued_wave` in `ui::animation`.
     aura_cli::ui::prompt::set_pretty(config.pretty);
     let permissions = PermissionChecker::load(&std::env::current_dir()?)?;
-    let mut backend = Backend::from_config(&rt, &config, &args)?;
+    let mut backend = Backend::from_config(&rt, &config, &args, is_standalone)?;
 
     let is_query = config.query.is_some();
 
@@ -128,8 +160,22 @@ fn main() -> Result<()> {
         }
         run_oneshot(&rt, config, permissions, &backend)
     } else {
-        run_repl(&rt, config, permissions, &backend, post_launch_warning)
+        run_repl(
+            &rt,
+            config,
+            permissions,
+            &backend,
+            post_launch_warning,
+            &telemetry,
+            is_standalone,
+        )
     };
+
+    // Drain telemetry before the runtime drops. Two-second budget; if the
+    // network sink is hanging we exit anyway — telemetry must never block
+    // user-facing shutdown. (One-shot never enabled it, so this is a
+    // cheap no-op there.)
+    rt.block_on(telemetry.shutdown(std::time::Duration::from_secs(2)));
 
     // Flush any buffered OTel spans before `rt` drops — the
     // `BatchSpanProcessor` exports on a timer (~5s) and we'd lose the

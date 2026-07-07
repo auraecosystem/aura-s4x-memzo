@@ -1,8 +1,10 @@
+use a2a::VERSION;
+use aura::RigBuilder;
 use aura::{
-    RequestCancellation, ResponseContent, StreamingAgent, UsageState, request_progress_subscribe,
-    tool_event_subscribe, tool_usage_subscribe,
+    RequestCancellation, ResponseContent, StreamingAgent, UsageState, approval_event_subscribe,
+    approval_event_unsubscribe, request_progress_subscribe, tool_event_subscribe,
+    tool_usage_subscribe,
 };
-use aura_config::RigBuilder;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -23,33 +25,18 @@ use crate::streaming::{
 };
 use crate::types::*;
 
-/// RAII guard that increments the active request counter on creation and
-/// decrements it on drop, notifying the shutdown task when the count hits zero.
-struct ActiveRequestGuard {
-    tracker: Arc<ActiveRequestTracker>,
-}
-
-impl ActiveRequestGuard {
-    fn new(tracker: Arc<ActiveRequestTracker>) -> Self {
-        tracker.increment();
-        Self { tracker }
-    }
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        self.tracker.decrement();
-    }
-}
-
 /// RAII guard for request-scoped subscriptions. Ensures cleanup even on panic.
 struct RequestResourceGuard {
     request_id: String,
+    pending_approvals: aura::hitl::PendingApprovals,
 }
 
 impl RequestResourceGuard {
-    fn new(request_id: String) -> Self {
-        Self { request_id }
+    fn new(request_id: String, pending_approvals: aura::hitl::PendingApprovals) -> Self {
+        Self {
+            request_id,
+            pending_approvals,
+        }
     }
 }
 
@@ -57,11 +44,14 @@ impl Drop for RequestResourceGuard {
     fn drop(&mut self) {
         use aura::{request_progress_unsubscribe, tool_event_unsubscribe, tool_usage_unsubscribe};
 
+        self.pending_approvals.cancel_request(&self.request_id);
+
         // Use try_current to avoid panic during runtime shutdown
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let id = self.request_id.clone();
             handle.spawn(async move {
                 RequestCancellation::unregister(&id);
+                approval_event_unsubscribe(&id).await;
                 request_progress_unsubscribe(&id).await;
                 tool_event_unsubscribe(&id).await;
                 tool_usage_unsubscribe(&id).await;
@@ -132,6 +122,7 @@ pub struct CompletionConfig {
     pub query_for_otel: String,
     pub message_count: usize,
     pub response_content: ResponseContent,
+    pub pending_approvals: aura::hitl::PendingApprovals,
 }
 
 /// Determines how stream output reaches the client.
@@ -144,6 +135,22 @@ pub enum DeliveryMode {
     Sse {
         chunk_tx: mpsc::Sender<Result<Bytes, String>>,
         heartbeat_interval: std::time::Duration,
+    },
+}
+
+/// Delivery channels after pre-startup setup. SSE receivers must exist before
+/// orchestration can publish side-channel events.
+enum DeliveryChannels {
+    Collect {
+        result_tx: oneshot::Sender<CollectedResult>,
+    },
+    Sse {
+        chunk_tx: mpsc::Sender<Result<Bytes, String>>,
+        heartbeat_interval: std::time::Duration,
+        progress_rx: mpsc::Receiver<aura::ProgressNotification>,
+        tool_event_rx: mpsc::Receiver<aura::ToolLifecycleEvent>,
+        tool_usage_rx: mpsc::Receiver<aura::ToolUsageEvent>,
+        approval_event_rx: mpsc::Receiver<aura::ApprovalLifecycleEvent>,
     },
 }
 
@@ -169,12 +176,21 @@ async fn build_agent_for_request(
     req_headers: &HashMap<String, String>,
     additional_tools: Vec<Box<dyn aura::ToolDyn>>,
     client_tools: Option<&[ClientToolDefinition]>,
+    request_id: String,
+    session_id: String,
+    pending_approvals: aura::hitl::PendingApprovals,
 ) -> Result<Arc<aura::Agent>, PrepareError> {
     let client_tool_defs =
         client_tools.map(|tools| tools.iter().map(aura::builder::ClientTool::from).collect());
-    let builder = RigBuilder::new(config.clone());
+    let builder = RigBuilder::new(config.clone(), pending_approvals);
     let agent = builder
-        .build_agent(Some(req_headers), additional_tools, client_tool_defs)
+        .build_agent(
+            Some(req_headers),
+            additional_tools,
+            client_tool_defs,
+            Some(request_id),
+            Some(session_id),
+        )
         .await
         .map_err(|e| {
             error!("Failed to build agent: {}", e);
@@ -199,6 +215,8 @@ pub struct RequestSetup {
     /// emit `finish_reason: "tool_calls"` instead of `"stop"` when the LLM
     /// invokes a passthrough tool.
     pub has_client_tools: bool,
+    /// Request id (`req_…`) shared by the agent build and the completion stream.
+    pub request_id: String,
 }
 
 /// Extract query, chat history, and build agent -- shared across both code paths.
@@ -216,6 +234,12 @@ pub async fn prepare_request(
     // the streaming layer to keep assistant tool_calls in chat history and emit
     // `finish_reason: "tool_calls"` when one fires.
     let has_client_tools = req.tools.is_some();
+
+    // Generate the request id up front so the agent build (single-agent or
+    // orchestration) shares one value with the completion stream. The HITL gate
+    // and approval events stamp this id; previously it was minted later in
+    // `build_completion_config`, after the agent was already built.
+    let request_id = format!("req_{}", Uuid::new_v4().simple());
 
     // Single pass: pull the user query out of `messages` and convert the rest
     // into Aura/Rig history, with optional client-tool support (preserves
@@ -238,6 +262,7 @@ pub async fn prepare_request(
             "you must provide a model parameter".to_string(),
         ));
     };
+    validate_hitl_delivery_mode(&config, req)?;
 
     // Get additional tools from the factory (e.g., CLI tools in standalone mode)
     let additional_tools = (data.additional_tools)();
@@ -252,12 +277,13 @@ pub async fn prepare_request(
     let streaming_agent: Arc<dyn StreamingAgent> = if config.orchestration_enabled() {
         // Orchestration path: build via streaming agent builder (returns Orchestrator).
         // Client tools are filtered per-coordinator/per-worker inside the orchestrator.
-        let builder = RigBuilder::new(config.clone());
+        let builder = RigBuilder::new(config.clone(), data.pending_approvals.clone());
         builder
             .build_streaming_agent_with_headers(
                 Some(req_headers_map),
                 Some(chat_session_id.to_string()),
                 client_tools_vec.clone(),
+                Some(request_id.clone()),
             )
             .await
             .map_err(|e| {
@@ -272,8 +298,16 @@ pub async fn prepare_request(
         } else {
             None
         };
-        build_agent_for_request(&config, req_headers_map, additional_tools, client_tools).await?
-            as Arc<dyn StreamingAgent>
+        build_agent_for_request(
+            &config,
+            req_headers_map,
+            additional_tools,
+            client_tools,
+            request_id.clone(),
+            chat_session_id.to_string(),
+            data.pending_approvals.clone(),
+        )
+        .await? as Arc<dyn StreamingAgent>
     };
 
     let (provider, model) = streaming_agent.get_provider_info();
@@ -291,7 +325,25 @@ pub async fn prepare_request(
         created_timestamp,
         chat_session_id: chat_session_id.to_string(),
         has_client_tools,
+        request_id,
     })
+}
+
+fn validate_hitl_delivery_mode(
+    config: &aura_config::Config,
+    req: &ChatCompletionRequest,
+) -> Result<(), PrepareError> {
+    let uses_conversational_hitl = matches!(
+        config.hitl.as_ref().map(|hitl| &hitl.route),
+        Some(aura_config::DecisionRouteConfig::Conversational { .. })
+    );
+    if uses_conversational_hitl && req.stream != Some(true) {
+        return Err(PrepareError::BadRequest(
+            "conversational HITL requires streaming responses; set `stream: true` so approval prompts can be delivered over SSE"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Handle chat completions endpoint
@@ -360,7 +412,7 @@ pub fn build_completion_config(
     } else {
         None
     };
-    let request_id = format!("req_{}", Uuid::new_v4().simple());
+    let request_id = setup.request_id.clone();
     let fallback_tool_parsing = setup.config.is_fallback_tool_parsing_enabled();
 
     let stream_config = StreamConfig::new(
@@ -405,6 +457,7 @@ pub fn build_completion_config(
         query_for_otel: setup.query.clone(),
         message_count,
         response_content,
+        pending_approvals: data.pending_approvals.clone(),
     }
 }
 
@@ -421,7 +474,8 @@ pub async fn execute_completion(
     let _active_guard = ActiveRequestGuard::new(config.active_requests.clone());
     let _cancellation = RequestCancellation::register(config.request_id.clone());
 
-    let _resource_guard = RequestResourceGuard::new(config.request_id.clone());
+    let _resource_guard =
+        RequestResourceGuard::new(config.request_id.clone(), config.pending_approvals.clone());
 
     // Destructure to move chat_history instead of cloning
     let RequestSetup {
@@ -434,7 +488,25 @@ pub async fn execute_completion(
         created_timestamp: _,
         chat_session_id,
         has_client_tools: _,
+        request_id: _,
     } = setup;
+
+    // Orchestration spawns inside `stream_with_timeout`, so SSE side-channel
+    // receivers must be subscribed before stream startup.
+    let delivery_channels = match delivery {
+        DeliveryMode::Collect { result_tx } => DeliveryChannels::Collect { result_tx },
+        DeliveryMode::Sse {
+            chunk_tx,
+            heartbeat_interval,
+        } => DeliveryChannels::Sse {
+            chunk_tx,
+            heartbeat_interval,
+            progress_rx: request_progress_subscribe(&config.request_id).await,
+            tool_event_rx: tool_event_subscribe(&config.request_id).await,
+            tool_usage_rx: tool_usage_subscribe(&config.request_id).await,
+            approval_event_rx: approval_event_subscribe(&config.request_id).await,
+        },
+    };
 
     // Create stream with timeout — single path for both Agent and Orchestrator
     let (stream, cancel_tx, usage_state) = streaming_agent
@@ -461,8 +533,8 @@ pub async fn execute_completion(
     };
     otel_ctx.record_input();
 
-    let termination = match delivery {
-        DeliveryMode::Collect { result_tx } => {
+    let termination = match delivery_channels {
+        DeliveryChannels::Collect { result_tx } => {
             let (outcome, termination) =
                 collect_stream_to_completion(&config.stream_config, &config.turn_context, stream)
                     .await;
@@ -477,21 +549,21 @@ pub async fn execute_completion(
             });
             termination
         }
-        DeliveryMode::Sse {
+        DeliveryChannels::Sse {
             chunk_tx,
             heartbeat_interval,
+            progress_rx,
+            tool_event_rx,
+            tool_usage_rx,
+            approval_event_rx,
         } => {
-            // Request-scoped subscriptions (isolated per request to prevent cross-tenant leakage)
-            let progress_rx = request_progress_subscribe(&config.request_id).await;
-            let tool_event_rx = tool_event_subscribe(&config.request_id).await;
-            let tool_usage_rx = tool_usage_subscribe(&config.request_id).await;
-
             let callbacks = StreamingCallbacks {
                 request_id: config.request_id.clone(),
                 agent: streaming_agent.clone(),
                 tool_event_rx,
                 progress_rx,
                 tool_usage_rx,
+                approval_event_rx,
                 usage_state: usage_state.clone(),
                 response_content,
                 model_name: model_str,
@@ -868,17 +940,24 @@ fn convert_tool_message(msg: &ChatMessage, client_tools_enabled: bool) -> Option
 /// Health check endpoint
 pub async fn health() -> Response {
     Json(serde_json::json!({
-        "status": "healthy"
+        "status": "healthy",
+        "timestamp": Utc::now().to_rfc3339(),
+        "aura_version": env!("CARGO_PKG_VERSION"),
+        "a2a_server": {
+            "version": VERSION,
+        },
     }))
     .into_response()
 }
 
 /// OpenAI-compatible model listing endpoint.
 /// Each model `id` maps to an agent's `alias` (if set) or `name` from the TOML config.
+/// Filters out `hidden` agents
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
     let models: Vec<serde_json::Value> = state
         .configs
         .iter()
+        .filter(|config| !config.agent.hidden)
         .map(|config| {
             let id = config.agent.alias.as_deref().unwrap_or(&config.agent.name);
             let created = config.agent.created_at / 1000;
@@ -900,6 +979,42 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
         "data": models
     }))
     .into_response()
+}
+
+/// Resolve a parked conversational approval by decision id.
+///
+/// `POST /v1/approvals/{decision_id}` — the ingress endpoint for attended
+/// approval decisions. Accepts the same JSON body as the webhook response:
+/// `{ "approved": bool, "reason": "..." }`.
+pub async fn resolve_approval(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(decision_id_str): axum::extract::Path<String>,
+    Json(body): Json<aura::hitl::ApprovalDecisionWire>,
+) -> Response {
+    let decision_id = match aura::hitl::DecisionId::parse(&decision_id_str) {
+        Ok(id) => id,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid decision id: {decision_id_str}"),
+                "invalid_request_error",
+            );
+        }
+    };
+    let decision = aura::hitl::ApprovalDecision::from(body);
+    match state.pending_approvals.resolve(&decision_id, decision) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(aura::hitl::ResolveError::NotFound) => error_response(
+            StatusCode::NOT_FOUND,
+            format!("no pending approval for decision id {decision_id}"),
+            "not_found",
+        ),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected resolve error",
+            "internal_error",
+        ),
+    }
 }
 
 /// Generate a chat session ID (simple GUID)
@@ -928,6 +1043,13 @@ fn error_response(
 mod tests {
     use super::*;
     use crate::types::{ChatMessage, ChatMessageFunctionCall, ChatMessageToolCall, Role};
+    use async_trait::async_trait;
+    use futures::stream::{self, BoxStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
 
     fn msg(role: Role, content: &str) -> ChatMessage {
         ChatMessage {
@@ -937,6 +1059,215 @@ mod tests {
             tool_call_id: None,
             name: None,
         }
+    }
+
+    fn make_test_config() -> aura_config::Config {
+        aura_config::Config {
+            memory_dir: None,
+            mcp: None,
+            vector_stores: vec![],
+            tools: None,
+            orchestration: None,
+            hitl: None,
+            agent: aura_config::AgentConfig {
+                name: "test-agent".to_string(),
+                ..aura_config::AgentConfig::default()
+            },
+        }
+    }
+
+    fn make_hitl_config(route: aura_config::DecisionRouteConfig) -> aura_config::Config {
+        aura_config::Config {
+            hitl: Some(aura_config::HitlConfig {
+                require_approval: vec![],
+                route,
+            }),
+            ..make_test_config()
+        }
+    }
+
+    fn chat_request_with_stream(stream: Option<bool>) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: Some("test-agent".to_string()),
+            messages: vec![msg(Role::User, "hello")],
+            max_tokens: None,
+            stream,
+            metadata: None,
+            tools: None,
+        }
+    }
+
+    #[test]
+    fn non_streaming_conversational_hitl_is_rejected() {
+        let config =
+            make_hitl_config(aura_config::DecisionRouteConfig::Conversational { timeout_secs: 60 });
+        let req = chat_request_with_stream(None);
+
+        let err = validate_hitl_delivery_mode(&config, &req).unwrap_err();
+
+        match err {
+            PrepareError::BadRequest(message) => {
+                assert!(message.contains("conversational HITL requires streaming responses"));
+                assert!(message.contains("stream: true"));
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_conversational_hitl_is_allowed() {
+        let config =
+            make_hitl_config(aura_config::DecisionRouteConfig::Conversational { timeout_secs: 60 });
+        let req = chat_request_with_stream(Some(true));
+
+        validate_hitl_delivery_mode(&config, &req).unwrap();
+    }
+
+    #[test]
+    fn non_streaming_webhook_hitl_is_allowed() {
+        let config = make_hitl_config(aura_config::DecisionRouteConfig::Webhook {
+            url: aura_config::WebhookUrl::new("http://127.0.0.1:8080/approve").unwrap(),
+            timeout_secs: 300,
+        });
+        let req = chat_request_with_stream(None);
+
+        validate_hitl_delivery_mode(&config, &req).unwrap();
+    }
+
+    struct StartupApprovalPublisher {
+        published: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl StreamingAgent for StartupApprovalPublisher {
+        fn get_provider_info(&self) -> (&str, &str) {
+            ("test", "fake")
+        }
+
+        async fn stream(
+            &self,
+            _query: &str,
+            _chat_history: Vec<aura::Message>,
+            _cancel_token: CancellationToken,
+            _request_id: &str,
+        ) -> Result<
+            BoxStream<'static, Result<aura::StreamItem, aura::StreamError>>,
+            aura::StreamError,
+        > {
+            Ok(Box::pin(stream::pending()))
+        }
+
+        async fn stream_with_timeout(
+            &self,
+            _query: &str,
+            _chat_history: Vec<aura::Message>,
+            _timeout: Duration,
+            request_id: &str,
+        ) -> (
+            BoxStream<'static, Result<aura::StreamItem, aura::StreamError>>,
+            watch::Sender<bool>,
+            aura::UsageState,
+        ) {
+            let event = aura::ApprovalLifecycleEvent::Requested(aura_events::ApprovalRequested {
+                decision_id: aura::hitl::DecisionId::generate().to_string(),
+                tool_name: "dangerous_apply".to_string(),
+                origin: aura_events::ApprovalOriginWire::ConfigGate {
+                    matched_pattern: "dangerous_*".to_string(),
+                },
+                scope: aura_events::AgentScopeWire::Single { session_id: None },
+            });
+            self.published.store(
+                aura::approval_event_broker::publish(request_id, event).await,
+                Ordering::SeqCst,
+            );
+
+            let (cancel_tx, _cancel_rx) = watch::channel(false);
+            (
+                Box::pin(stream::pending()),
+                cancel_tx,
+                aura::UsageState::new(),
+            )
+        }
+
+        async fn cancel_and_close_mcp(&self, _request_id: &str, _reason: &str) -> usize {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_approval_subscription_exists_before_stream_startup() {
+        let request_id = format!("req_test_{}", Uuid::new_v4().simple());
+        let published = Arc::new(AtomicBool::new(false));
+        let agent: Arc<dyn StreamingAgent> = Arc::new(StartupApprovalPublisher {
+            published: Arc::clone(&published),
+        });
+        let setup = RequestSetup {
+            query: "trigger approval".to_string(),
+            chat_history: vec![],
+            streaming_agent: agent,
+            config: make_test_config(),
+            completion_id: "chatcmpl-test".to_string(),
+            model_str: "test/fake".to_string(),
+            created_timestamp: 1_700_000_000,
+            chat_session_id: "cs-test".to_string(),
+            has_client_tools: false,
+            request_id: request_id.clone(),
+        };
+        let config = CompletionConfig {
+            request_id,
+            timeout_duration: Duration::from_secs(30),
+            first_chunk_timeout: None,
+            stream_config: StreamConfig::new(false, false, ToolResultMode::default(), 0),
+            turn_context: TurnContext::new(
+                "chatcmpl-test".to_string(),
+                "test/fake".to_string(),
+                1_700_000_000,
+                None,
+                "cs-test",
+            ),
+            stream_shutdown_token: CancellationToken::new(),
+            active_requests: Arc::new(ActiveRequestTracker::default()),
+            provider: "test".to_string(),
+            model: "fake".to_string(),
+            query_for_otel: "trigger approval".to_string(),
+            message_count: 1,
+            response_content: ResponseContent::new(),
+            pending_approvals: aura::hitl::PendingApprovals::new(),
+        };
+        let (chunk_tx, mut chunk_rx) = mpsc::channel(8);
+
+        let task = tokio::spawn(execute_completion(
+            setup,
+            config,
+            DeliveryMode::Sse {
+                chunk_tx,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+        ));
+
+        let mut saw_approval_event = false;
+        for _ in 0..8 {
+            let chunk = tokio::time::timeout(Duration::from_secs(1), chunk_rx.recv())
+                .await
+                .expect("SSE chunk should arrive")
+                .expect("SSE channel should stay open")
+                .expect("SSE chunk should be successful");
+            let text = std::str::from_utf8(&chunk).expect("SSE chunk is UTF-8");
+            if text.contains("aura.approval_requested") {
+                saw_approval_event = true;
+                break;
+            }
+        }
+        task.abort();
+
+        assert!(
+            published.load(Ordering::SeqCst),
+            "approval publish during stream startup should find an active subscriber",
+        );
+        assert!(
+            saw_approval_event,
+            "startup approval event should be delivered over SSE",
+        );
     }
 
     #[test]
@@ -1156,6 +1487,74 @@ mod tests {
         assert_eq!(history.len(), 1);
     }
 
+    // --- list_models tests ---
+
+    fn make_state(configs: Vec<aura_config::Config>) -> Arc<AppState> {
+        Arc::new(AppState {
+            configs: Arc::new(configs),
+            tool_result_mode: crate::streaming::ToolResultMode::None,
+            tool_result_max_length: 0,
+            streaming_buffer_size: 32,
+            aura_custom_events: false,
+            aura_emit_reasoning: false,
+            streaming_timeout_secs: 0,
+            first_chunk_timeout_secs: 0,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
+            stream_shutdown_token: tokio_util::sync::CancellationToken::new(),
+            active_requests: Arc::new(crate::types::ActiveRequestTracker::new()),
+            default_agent: None,
+            additional_tools: Arc::new(Vec::new),
+            pending_approvals: aura::hitl::PendingApprovals::new(),
+        })
+    }
+
+    fn parse_config(toml: &str) -> aura_config::Config {
+        aura_config::Config::parse_toml(toml).expect("invalid test config")
+    }
+
+    #[tokio::test]
+    async fn test_list_models_returns_non_hidden_agents() {
+        let hidden = parse_config(
+            r#"
+[agent]
+name = "hidden-agent"
+system_prompt = "You are hidden."
+hidden = true
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+"#,
+        );
+
+        let visible = parse_config(
+            r#"
+[agent]
+name = "visible-agent"
+system_prompt = "You are visible."
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+"#,
+        );
+
+        let state = make_state(vec![hidden, visible]);
+        let resp = list_models(State(state)).await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let data = json["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "visible-agent");
+        assert_eq!(data[0]["object"], "model");
+        assert_eq!(data[0]["owned_by"], "openai");
+    }
+
     // --- streaming / response builder tests ---
 
     use crate::streaming::{
@@ -1310,5 +1709,143 @@ mod tests {
         assert_eq!(json["usage"]["completion_tokens"], 0);
         assert_eq!(json["usage"]["total_tokens"], 0);
         assert_eq!(json["choices"][0]["finish_reason"], "stop");
+    }
+
+    mod approval_ingress {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::Router;
+        use axum::routing::post;
+        use tower::ServiceExt;
+
+        use crate::streaming::ToolResultMode;
+        use crate::types::{ActiveRequestTracker, AppState};
+
+        fn test_app_state() -> Arc<AppState> {
+            Arc::new(AppState {
+                configs: Arc::new(vec![]),
+                tool_result_mode: ToolResultMode::default(),
+                tool_result_max_length: 0,
+                streaming_buffer_size: 0,
+                aura_custom_events: false,
+                aura_emit_reasoning: false,
+                streaming_timeout_secs: 0,
+                first_chunk_timeout_secs: 0,
+                shutdown_token: tokio_util::sync::CancellationToken::new(),
+                stream_shutdown_token: tokio_util::sync::CancellationToken::new(),
+                active_requests: Arc::new(ActiveRequestTracker::default()),
+                default_agent: None,
+                additional_tools: Arc::new(Vec::new),
+                pending_approvals: aura::hitl::PendingApprovals::new(),
+            })
+        }
+
+        fn approval_router(state: Arc<AppState>) -> Router {
+            Router::new()
+                .route(
+                    "/v1/approvals/{decision_id}",
+                    post(super::super::resolve_approval),
+                )
+                .with_state(state)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn resolve_approval_returns_204_and_wakes_parked() {
+            let state = test_app_state();
+            let app = approval_router(state.clone());
+
+            let req = aura::hitl::ApprovalRequest {
+                version: aura::hitl::PROTOCOL_VERSION,
+                decision_id: aura::hitl::DecisionId::generate(),
+                request_id: "req-smoke".into(),
+                scope: aura::hitl::AgentScope::Single { session_id: None },
+                origin: aura::hitl::ApprovalOrigin::ConfigGate {
+                    matched_pattern: "test_*".into(),
+                },
+                items: vec![],
+            };
+            let decision_id = req.decision_id;
+            let handle = state
+                .pending_approvals
+                .register(req, Duration::from_secs(60));
+
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/approvals/{decision_id}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::to_string(&serde_json::json!({
+                                "approved": true
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+
+            let cancel = aura::request_cancellation::RequestCancelToken::unbound();
+            let outcome = handle.outcome(&cancel).await;
+            assert_eq!(
+                outcome,
+                aura::hitl::ApprovalOutcome::Decided(aura::hitl::ApprovalDecision::Approved)
+            );
+        }
+
+        #[tokio::test]
+        async fn resolve_unknown_id_returns_404() {
+            let state = test_app_state();
+            let app = approval_router(state);
+            let fake_id = aura::hitl::DecisionId::generate();
+
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/approvals/{fake_id}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"approved": true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn resolve_bad_uuid_returns_400() {
+            let state = test_app_state();
+            let app = approval_router(state);
+
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/approvals/not-a-uuid")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"approved": true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid decision id")
+            );
+        }
     }
 }

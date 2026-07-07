@@ -1,5 +1,5 @@
 use crate::{
-    config::{AgentConfig, LlmConfig, McpServerConfig, VectorStoreType},
+    config::{AgentRuntimeConfig, LlmConfig, McpServerConfig, VectorStoreType},
     error::{BuilderError, BuilderResult},
     mcp::McpManager,
     passthrough_tool::PassthroughTool,
@@ -8,6 +8,7 @@ use crate::{
         StreamedAssistantContent,
     },
     scratchpad,
+    skill_tool::{SkillToolset, render_skill_catalog},
     tool_wrapper::WrappedTool,
     tools::{FilesystemTool, ListDirTool, ReadFileTool, WriteFileTool},
     vector_dynamic::DynamicVectorSearchTool,
@@ -161,7 +162,7 @@ impl Agent {
     /// in `Agent::stream_*_with_timeout`, not here, so this constructor
     /// stays free of request-shape parameters.
     async fn setup_single_agent_scratchpad(
-        config: &mut AgentConfig,
+        config: &mut AgentRuntimeConfig,
         mcp_manager: Option<&Arc<McpManager>>,
     ) -> Result<Option<scratchpad::ContextBudget>, Box<dyn std::error::Error + Send + Sync>> {
         if config.orchestration_enabled() {
@@ -237,6 +238,7 @@ impl Agent {
         let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
             sp_cfg: &sp_cfg,
             storage_dir: std::path::Path::new(&memory_dir),
+            read_root: None,
             scratchpad_tool_map,
             context_window,
             initial_used,
@@ -285,7 +287,7 @@ impl Agent {
     /// but the streaming layer terminates the stream when one is invoked so the
     /// client can execute the tool locally. Pass `None` to disable.
     pub async fn new(
-        config: &AgentConfig,
+        config: &AgentRuntimeConfig,
         additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
         client_tools: Option<Vec<ClientTool>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -299,11 +301,46 @@ impl Agent {
             None
         };
 
-        // Clone so setup_single_agent_scratchpad can mutate extension fields
-        // (tool_wrapper, preamble_override, scratchpad_tools_config).
+        // Clone so setup_single_agent_scratchpad and HITL can mutate extension
+        // fields (tool_wrapper, preamble_override, scratchpad_tools_config,
+        // hitl_request_approval_tool).
         let mut config_owned = config.clone();
         let agent_scratchpad_budget =
             Self::setup_single_agent_scratchpad(&mut config_owned, mcp_manager.as_ref()).await?;
+
+        // HITL gate for single-agent mode. Orchestration workers wire their
+        // own gate in create_worker with per-task AgentScope::Worker; this
+        // covers single-agent only (AgentScope::Single).
+        if !config_owned.orchestration_enabled()
+            && let Some(ref hitl) = config_owned.hitl
+        {
+            let scope = crate::hitl::AgentScope::Single {
+                session_id: config_owned
+                    .session_id
+                    .clone()
+                    .map(crate::config::SessionId::new),
+            };
+            let request_id = config_owned.request_id.clone().unwrap_or_default();
+            let gate: Arc<dyn crate::tool_wrapper::ToolWrapper> =
+                Arc::new(crate::hitl::HitlApprovalWrapper::new(
+                    hitl.patterns.clone(),
+                    hitl.route.clone(),
+                    scope.clone(),
+                    request_id.clone(),
+                ));
+            config_owned.tool_wrapper = Some(match config_owned.tool_wrapper.take() {
+                Some(existing) => Arc::new(crate::tool_wrapper::ComposedWrapper::new(vec![
+                    gate, existing,
+                ])),
+                None => gate,
+            });
+            config_owned.hitl_request_approval_tool = Some(crate::hitl::RequestApprovalTool::new(
+                hitl.route.clone(),
+                scope,
+                request_id,
+            ));
+        }
+
         let config = &config_owned;
 
         // Scratchpad bonus only applies when scratchpad was actually wired up
@@ -362,6 +399,11 @@ impl Agent {
         // Extract model name for logging
         let model_name = config.llm.model_name().to_string();
 
+        let mut system_prompt = config.effective_preamble().to_string();
+        if let Some(catalog) = render_skill_catalog(&config.agent.skills) {
+            system_prompt.push_str(&catalog);
+        }
+
         // Build provider-specific agent with tools
         // Each branch creates its own completion model and agent builder,
         // adds tools using the shared BuilderState helper, then wraps in ProviderAgent
@@ -396,7 +438,7 @@ impl Agent {
 
                 // Create agent builder with system prompt and temperature
                 let mut agent_builder = rig::agent::AgentBuilder::new(completion_model);
-                agent_builder = agent_builder.preamble(config.effective_preamble());
+                agent_builder = agent_builder.preamble(&system_prompt);
                 if let Some(temp) = temperature {
                     agent_builder = agent_builder.temperature(*temp);
                 }
@@ -462,7 +504,7 @@ impl Agent {
 
                 // Create agent builder with system prompt and temperature
                 let mut agent_builder = rig::agent::AgentBuilder::new(completion_model);
-                agent_builder = agent_builder.preamble(config.effective_preamble());
+                agent_builder = agent_builder.preamble(&system_prompt);
                 if let Some(temp) = temperature {
                     agent_builder = agent_builder.temperature(*temp);
                 }
@@ -527,7 +569,7 @@ impl Agent {
 
                 // Create agent builder with system prompt and temperature
                 let mut agent_builder = rig::agent::AgentBuilder::new(completion_model);
-                agent_builder = agent_builder.preamble(config.effective_preamble());
+                agent_builder = agent_builder.preamble(&system_prompt);
                 if let Some(temp) = temperature {
                     agent_builder = agent_builder.temperature(*temp);
                 }
@@ -576,7 +618,7 @@ impl Agent {
                 let completion_model = client.completion_model(model);
 
                 let mut agent_builder = rig::agent::AgentBuilder::new(completion_model);
-                agent_builder = agent_builder.preamble(config.effective_preamble());
+                agent_builder = agent_builder.preamble(&system_prompt);
                 if let Some(temp) = temperature {
                     agent_builder = agent_builder.temperature(*temp);
                 }
@@ -620,7 +662,7 @@ impl Agent {
 
                 // Create agent builder with system prompt and temperature
                 let mut agent_builder = rig::agent::AgentBuilder::new(completion_model);
-                agent_builder = agent_builder.preamble(config.effective_preamble());
+                agent_builder = agent_builder.preamble(&system_prompt);
                 if let Some(temp) = temperature {
                     agent_builder = agent_builder.temperature(*temp);
                 }
@@ -641,6 +683,56 @@ impl Agent {
                 let agent = builder_state.build();
 
                 ProviderAgent::Ollama(agent)
+            }
+            LlmConfig::OpenRouter {
+                api_key,
+                model,
+                base_url,
+                temperature,
+                additional_params,
+                ..
+            } => {
+                tracing::info!("Initializing OpenRouter provider");
+                tracing::debug!("  Model: {}", model);
+
+                let mut client_builder =
+                    rig::providers::openrouter::Client::<reqwest::Client>::builder()
+                        .api_key(api_key);
+
+                if let Some(url) = base_url {
+                    tracing::info!("  Using custom base URL: {}", url);
+                    client_builder = client_builder.base_url(url);
+                }
+
+                let client = client_builder.build()?;
+                tracing::info!("OpenRouter client initialized successfully");
+
+                let completion_model = client.completion_model(model);
+
+                let mut agent_builder = rig::agent::AgentBuilder::new(completion_model);
+                agent_builder = agent_builder.preamble(&system_prompt);
+                if let Some(temp) = temperature {
+                    agent_builder = agent_builder.temperature(*temp);
+                }
+                if let Some(max) = config.llm.max_tokens() {
+                    agent_builder = agent_builder.max_tokens(max);
+                }
+                if let Some(params) = additional_params {
+                    agent_builder = agent_builder.additional_params(params.clone());
+                }
+
+                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = if let Some(ref tools) = client_tools {
+                    Self::add_passthrough_tools(builder_state, tools)
+                } else {
+                    builder_state
+                };
+                let builder_state =
+                    Self::add_all_tools(builder_state, config, &mcp_manager, additional_tools)
+                        .await?;
+                let agent = builder_state.build();
+
+                ProviderAgent::OpenRouter(agent)
             }
         };
 
@@ -695,7 +787,7 @@ impl Agent {
     /// wrapped tool call.
     pub(crate) async fn add_all_tools<M>(
         mut builder_state: BuilderState<M>,
-        config: &AgentConfig,
+        config: &AgentRuntimeConfig,
         mcp_manager: &Option<Arc<McpManager>>,
         additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
     ) -> Result<BuilderState<M>, Box<dyn std::error::Error + Send + Sync>>
@@ -736,7 +828,7 @@ impl Agent {
                         let tool_adaptor = crate::mcp_dynamic::McpToolAdaptor::new(
                             mcp_tool.clone(),
                             server_name.clone(),
-                            client_arc.clone(),
+                            Arc::clone(&client_arc),
                         );
 
                         // Wrap with tool_wrapper if configured
@@ -769,7 +861,7 @@ impl Agent {
                         let tool_adaptor = crate::mcp_dynamic::McpToolAdaptor::new(
                             mcp_tool.clone(),
                             server_name.clone(),
-                            client_arc.clone(),
+                            Arc::clone(&client_arc),
                         );
 
                         builder_state = Self::add_mcp_tool(builder_state, tool_adaptor, config);
@@ -822,42 +914,35 @@ impl Agent {
             tracing::info!("All vector stores configured successfully");
         }
 
-        // Add STDIO MCP tools using rmcp_tools
-        if let Some(mcp_manager) = mcp_manager.as_deref()
-            && !mcp_manager.tool_definitions.is_empty()
-        {
-            let filtered_definitions: Vec<_> = mcp_manager
-                .tool_definitions
-                .iter()
-                .filter(|(tool, _)| config.tool_matches_filter(&tool.name))
-                .collect();
-            log_filtered_tools(
-                "",
-                "STDIO",
-                "MCP servers",
-                filtered_definitions.len(),
-                mcp_manager.tool_definitions.len(),
-            );
+        // Add STDIO tools using dynamic adaptors
+        if let Some(mcp_manager) = mcp_manager.as_deref() {
+            for (server_name, client) in &mcp_manager.stdio_clients {
+                if let Some(server_tools) = mcp_manager.stdio_tools.get(server_name) {
+                    let filtered_tools: Vec<_> = server_tools
+                        .iter()
+                        .filter(|t| config.tool_matches_filter(&t.name))
+                        .collect();
+                    log_filtered_tools(
+                        "",
+                        "STDIO",
+                        server_name,
+                        filtered_tools.len(),
+                        server_tools.len(),
+                    );
 
-            // Group tools by client (rmcp_tools takes Vec<Tool> + one client)
-            use std::collections::HashMap;
-            let mut tools_by_client: HashMap<
-                String,
-                (Vec<rmcp::model::Tool>, rmcp::service::ServerSink),
-            > = HashMap::new();
+                    let client_arc = Arc::new(client.clone());
+                    for mcp_tool in filtered_tools {
+                        tracing::info!("  Adding dynamic STDIO tool: {}", mcp_tool.name);
 
-            for (tool, client) in filtered_definitions {
-                let client_key = format!("{client:?}");
-                tools_by_client
-                    .entry(client_key)
-                    .or_insert_with(|| (Vec::new(), client.clone()))
-                    .0
-                    .push(tool.clone());
-            }
+                        let tool_adaptor = crate::mcp_dynamic::McpToolAdaptor::new(
+                            mcp_tool.clone(),
+                            server_name.clone(),
+                            Arc::clone(&client_arc),
+                        );
 
-            for (_key, (tools, client)) in tools_by_client {
-                tracing::info!("  Adding {} STDIO tools for client group", tools.len());
-                builder_state = builder_state.add_rmcp_tools(tools, client);
+                        builder_state = Self::add_mcp_tool(builder_state, tool_adaptor, config);
+                    }
+                }
             }
         }
 
@@ -882,9 +967,28 @@ impl Agent {
                 .add_tool(ReadTool::new(s.clone(), b.clone()));
         }
 
-        // Add read_artifact tool when orchestration persistence is available
+        // Add read_artifact tool when orchestration persistence is available.
+        // When the scratchpad is active, hand it the budget + storage so a
+        // large artifact is returned as an in-place pointer (explored with the
+        // scratchpad read tools).
         if let Some(ref persistence) = config.orchestration_persistence {
-            let read_artifact = crate::orchestration::ReadArtifactTool::new(persistence.clone());
+            let mut read_artifact =
+                crate::orchestration::ReadArtifactTool::new(persistence.clone());
+            if let Some(ref scratchpad) = config.scratchpad_tools_config {
+                let read_root = scratchpad.storage.read_root().to_path_buf();
+                let run_path = persistence.lock().await.run_path().to_path_buf();
+                if !run_path.starts_with(&read_root) {
+                    tracing::warn!(
+                        "read_artifact scratchpad read_root {} does not cover the artifacts \
+                         directory under {}; large artifacts will be refused instead of \
+                         explorable in place",
+                        read_root.display(),
+                        run_path.display(),
+                    );
+                }
+                read_artifact = read_artifact
+                    .with_scratchpad(scratchpad.budget.clone(), scratchpad.storage.clone());
+            }
             builder_state = builder_state.add_tool(read_artifact);
         }
 
@@ -894,17 +998,27 @@ impl Agent {
             builder_state = builder_state.add_tool(submit_tool);
         }
 
-        // Add get_conversation_context tool when chat history is available
-        if let Some(ref history) = config.orchestration_chat_history {
-            let context_tool =
-                crate::orchestration::GetConversationContextTool::new(history.clone());
-            builder_state = builder_state.add_tool(context_tool);
+        // Attach the agent-callable request_approval tool when HITL pre-built one
+        // for this build (orchestration workers set it in `create_worker`; the
+        // single-agent path leaves it unset until that surface is wired).
+        if let Some(ref approval_tool) = config.hitl_request_approval_tool {
+            builder_state = builder_state.add_tool(approval_tool.clone());
         }
 
         // Add additional custom tools (e.g., CLI local tools in standalone mode)
         if !additional_tools.is_empty() {
             tracing::info!("Adding {} additional custom tools", additional_tools.len());
             builder_state = builder_state.add_tools_dyn(additional_tools);
+        }
+
+        if let Some(toolset) = SkillToolset::new(&config.agent.skills) {
+            tracing::info!(
+                "Adding skill tools (load_skill, read_skill_file) with {} skills",
+                config.agent.skills.len(),
+            );
+            builder_state = builder_state
+                .add_tool(toolset.load)
+                .add_tool(toolset.read_file);
         }
 
         Ok(builder_state)
@@ -917,7 +1031,7 @@ impl Agent {
     fn add_mcp_tool<M, T>(
         builder_state: BuilderState<M>,
         tool: T,
-        config: &AgentConfig,
+        config: &AgentRuntimeConfig,
     ) -> BuilderState<M>
     where
         M: rig::completion::CompletionModel + Send + Sync,
@@ -1436,6 +1550,13 @@ impl StreamingAgent for Agent {
     fn context_window(&self) -> Option<u64> {
         self.context_window
     }
+
+    fn mcp_server_status(&self) -> Vec<aura_events::McpServerStatus> {
+        self.mcp_manager
+            .as_ref()
+            .map(|m| m.server_status_snapshot())
+            .unwrap_or_default()
+    }
 }
 
 /// Build the appropriate streaming agent based on configuration.
@@ -1449,7 +1570,7 @@ impl StreamingAgent for Agent {
 /// with a warning. In single-agent mode, they are attached to the agent only
 /// when `[agent].enable_client_tools = true` (filtered by `client_tool_filter`).
 pub async fn build_streaming_agent(
-    config: &crate::config::AgentConfig,
+    config: &crate::config::AgentRuntimeConfig,
     client_tools: Option<Vec<ClientTool>>,
 ) -> Result<Arc<dyn StreamingAgent>, Box<dyn std::error::Error + Send + Sync>> {
     use crate::orchestration::OrchestratorFactory;
@@ -1469,6 +1590,12 @@ pub async fn build_streaming_agent(
         // Standard single-agent mode: gate client tools on the agent's TOML opt-in
         // and apply its client_tool_filter.
         tracing::info!("Building Agent (orchestration.enabled = false)");
+        if config.hitl.is_some() {
+            tracing::info!(
+                "Single-agent HITL gate active: tool calls matching configured \
+                 globs will require approval via the configured route"
+            );
+        }
         let attached = if config.agent.enable_client_tools {
             client_tools.map(|tools| {
                 tools
@@ -1486,12 +1613,12 @@ pub async fn build_streaming_agent(
 
 /// Builder for constructing Rig agents from configuration
 pub struct AgentBuilder {
-    config: AgentConfig,
+    config: AgentRuntimeConfig,
 }
 
 impl AgentBuilder {
     /// Create a new builder from configuration
-    pub fn new(config: AgentConfig) -> Self {
+    pub fn new(config: AgentRuntimeConfig) -> Self {
         // Log the configuration for debugging
         tracing::info!("=== Agent Configuration ===");
 
@@ -1523,6 +1650,15 @@ impl AgentBuilder {
                 model, base_url, ..
             } => {
                 tracing::info!("LLM Provider: Ollama");
+                tracing::info!("LLM Model: {}", model);
+                if let Some(url) = base_url {
+                    tracing::info!("Base URL: {}", url);
+                }
+            }
+            LlmConfig::OpenRouter {
+                model, base_url, ..
+            } => {
+                tracing::info!("LLM Provider: OpenRouter");
                 tracing::info!("LLM Model: {}", model);
                 if let Some(url) = base_url {
                     tracing::info!("Base URL: {}", url);

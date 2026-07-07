@@ -6,7 +6,7 @@
 //! same `process_sse_events` parser used by the HTTP backend. This guarantees
 //! identical behavior whether the CLI connects via HTTP or runs standalone.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use aura_web_server::types::{
     ChatMessageToolCall, ClientFunctionDefinition, ClientToolDefinition, Role,
 };
 
-use crate::api::stream::{StreamResult, process_sse_events};
+use crate::api::stream::{StreamHandler, StreamResult, process_sse_events};
 use crate::api::types::{Message, ToolCallInfo, ToolDefinition};
 use crate::ui::prompt::get_selected_model;
 
@@ -57,6 +57,30 @@ impl DirectBackend {
         config_path: &str,
         extra_headers: Vec<(String, String)>,
     ) -> Result<Self> {
+        // Surface a friendly, actionable message when the config is simply
+        // missing, instead of leaking a raw "No such file or directory" IO
+        // error. This is the common first-run case: `aura-cli` defaults to
+        // `config.toml` in the current directory when neither `--config` nor
+        // `--api-url` is given.
+        if !std::path::Path::new(config_path).exists() {
+            // Derive the program name from the running executable rather than
+            // hardcoding it, so the suggested command stays correct if the
+            // binary is renamed (e.g. `aura-cli` -> `aura`).
+            let prog = std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "aura".to_string());
+            anyhow::bail!(
+                "No agent config found at `{config_path}`.\n\n\
+                 Standalone mode needs a TOML agent config. To get started:\n  \
+                 • run `{prog} init` to generate one in the current directory\n  \
+                 • pass `--config <path>` to point at an existing config file or directory\n  \
+                 • set `--api-url <url>` (or AURA_API_URL) to connect to a running aura-web-server instead"
+            );
+        }
+
         let configs =
             aura_config::load_config(config_path).context("Failed to load agent config")?;
         if configs.is_empty() {
@@ -77,6 +101,7 @@ impl DirectBackend {
             active_requests: Arc::new(ActiveRequestTracker::new()),
             default_agent: None,
             additional_tools: additional_tools_factory(),
+            pending_approvals: aura::hitl::PendingApprovals::new(),
         });
 
         let headers_map = extra_headers.into_iter().collect();
@@ -101,11 +126,19 @@ impl DirectBackend {
             .any(|c| !c.orchestration_enabled() && c.agent.enable_client_tools)
     }
 
+    /// In-process pending approvals registry for direct (standalone) approval
+    /// resolution. The CLI REPL uses this to resolve conversational approvals
+    /// without an HTTP round-trip to `/v1/approvals/{id}`.
+    pub fn pending_approvals(&self) -> aura::hitl::PendingApprovals {
+        self.app_state.pending_approvals.clone()
+    }
+
     /// Return the effective model ID for each loaded config.
     pub(crate) fn model_ids(&self) -> Vec<String> {
         self.app_state
             .configs
             .iter()
+            .filter(|c| !c.agent.hidden)
             .map(|c| {
                 c.agent
                     .alias
@@ -205,6 +238,7 @@ impl DirectBackend {
             active_requests: old.active_requests.clone(),
             default_agent: old.default_agent.clone(),
             additional_tools: additional_tools_factory(),
+            pending_approvals: old.pending_approvals.clone(),
         });
     }
 
@@ -239,13 +273,7 @@ impl DirectBackend {
         tools: Option<&[ToolDefinition]>,
         session_id: &str,
         cancel: Arc<AtomicBool>,
-        on_token: impl FnMut(&str),
-        on_tool_requested: impl FnMut(&str, &str, &BTreeMap<String, serde_json::Value>),
-        on_tool_start: impl FnMut(&str, &str),
-        on_tool_complete: impl FnMut(&str, &str, Duration, Option<&str>),
-        on_usage: impl FnMut(u64, u64),
-        on_raw_event: impl FnMut(&str, &str),
-        on_orchestrator_event: impl FnMut(&str, &serde_json::Value),
+        handler: &mut impl StreamHandler,
     ) -> Result<StreamResult> {
         let selected = get_selected_model();
         let mut req = Self::build_chat_request(messages, tools, selected);
@@ -283,18 +311,7 @@ impl DirectBackend {
         let sse_stream = byte_stream.eventsource();
 
         // Parse SSE events through the same parser used by the HTTP backend
-        process_sse_events(
-            sse_stream,
-            cancel,
-            on_token,
-            on_tool_requested,
-            on_tool_start,
-            on_tool_complete,
-            on_usage,
-            on_raw_event,
-            on_orchestrator_event,
-        )
-        .await
+        process_sse_events(sse_stream, cancel, handler).await
     }
 
     pub async fn summarize(
@@ -426,6 +443,7 @@ mod tests {
             active_requests: Arc::new(ActiveRequestTracker::new()),
             default_agent: None,
             additional_tools: additional_tools_factory(),
+            pending_approvals: aura::hitl::PendingApprovals::new(),
         });
         DirectBackend {
             app_state,
@@ -531,6 +549,25 @@ mod tests {
             make_config("Code Agent", None, ""),
         ]);
         assert_eq!(backend.model_ids(), vec!["math", "Code Agent"]);
+    }
+
+    #[test]
+    fn model_ids_excludes_hidden_agents() {
+        let mut hidden = make_config("Secret Agent", None, "");
+        hidden.agent.hidden = true;
+        let backend = make_backend(vec![make_config("Visible Agent", None, ""), hidden]);
+        assert_eq!(backend.model_ids(), vec!["Visible Agent"]);
+    }
+
+    #[test]
+    fn find_matching_model_finds_hidden_agents() {
+        let mut hidden = make_config("Secret Agent", None, "");
+        hidden.agent.hidden = true;
+        let backend = make_backend(vec![hidden]);
+        assert_eq!(
+            backend.find_matching_model("Secret Agent"),
+            Some("Secret Agent".to_string())
+        );
     }
 
     // -----------------------------------------------------------------------

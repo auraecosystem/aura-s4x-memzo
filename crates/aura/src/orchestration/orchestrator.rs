@@ -48,7 +48,7 @@ use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::Agent;
-use crate::config::{AgentConfig, LlmConfig};
+use crate::config::{AgentRuntimeConfig, LlmConfig};
 use crate::mcp::McpManager;
 use crate::provider_agent::{BuilderState, ProviderAgent, StreamError, StreamItem};
 use crate::scratchpad;
@@ -63,8 +63,8 @@ use super::events::OrchestratorEvent;
 use super::persistence::ExecutionPersistence;
 use super::prompt_journal::{JournalPhase, PromptJournal};
 use super::types::{
-    FailedTaskRecord, FailureCategory, FailureSummary, IterationContext, IterationOutcome, Plan,
-    PlanningResponse, TaskState, TaskStatus,
+    FailedTaskRecord, FailureCategory, FailureSummary, IterationContext, IterationOutcome,
+    IterationTimings, Plan, PlanningResponse, TaskState, TaskStatus,
 };
 
 // ============================================================================
@@ -92,7 +92,6 @@ struct TaskExecutionParams<'a> {
     task_description: &'a str,
     task_context: &'a Option<String>,
     worker_name: Option<&'a str>,
-    plan_goal: &'a str,
 }
 
 /// Result from `execute_task` including structured output from `submit_result`.
@@ -137,11 +136,31 @@ struct CoordinatorTools {
     routing_tools: RoutingToolSet,
     read_artifact: Option<ReadArtifactTool>,
     list_prior_runs: Option<super::tools::ListPriorRunsTool>,
+    skill_tools: Option<crate::skill_tool::SkillToolset>,
 }
 
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/// Apply the per-worker skill override onto the cloned agent config.
+///
+/// Overrides live in `worker_skills`, keyed by worker name and discovered by
+/// `RigBuilder` at build time: a present key replaces `[agent.skills]` for
+/// that worker; an absent key inherits.
+fn apply_worker_skills_override(
+    worker_config: &mut crate::config::AgentRuntimeConfig,
+    worker_name: Option<&str>,
+) {
+    if let Some(override_skills) =
+        worker_name.and_then(|name| worker_config.worker_skills.get(name))
+    {
+        worker_config.agent.skills = match override_skills {
+            crate::config::WorkerSkills::Disable => Vec::new(),
+            crate::config::WorkerSkills::Override(skills) => skills.clone(),
+        };
+    }
+}
 
 /// Spawns a task that monitors for external cancellation or timeout,
 /// cancelling the provided token when either occurs.
@@ -236,6 +255,69 @@ fn tool_event_to_orchestrator_event(
     }
 }
 
+/// Forward a `ToolCallStarted` event for a non-MCP tool the worker
+/// `ObserverWrapper` does not cover: skills, orchestration operations, and
+/// scratchpad tools when enabled (see [`scratchpad::should_forward_tool_event`]).
+/// Records the start instant so the completion can report a duration. No-op
+/// without an event channel. Used by both `stream_and_forward` (workers) and
+/// `stream_and_collect` (coordinator) so skill use surfaces in both roles.
+async fn forward_internal_tool_started(
+    event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+    task_id: Option<usize>,
+    worker_id: &str,
+    tool_call_id: &str,
+    tool_name: &str,
+    raw_arguments: &str,
+    starts: &mut std::collections::HashMap<String, std::time::Instant>,
+) {
+    let Some(tx) = event_tx else { return };
+    let tool_call_id = tool_call_id.to_string();
+    starts.insert(tool_call_id.clone(), std::time::Instant::now());
+    let arguments = serde_json::from_str(raw_arguments).unwrap_or_else(|_| serde_json::json!({}));
+    let _ = tx
+        .send(Ok(StreamItem::OrchestratorEvent(
+            OrchestratorEvent::ToolCallStarted {
+                task_id,
+                tool_call_id,
+                tool_name: tool_name.to_string(),
+                worker_id: worker_id.to_string(),
+                arguments,
+            },
+        )))
+        .await;
+}
+
+/// Companion to [`forward_internal_tool_started`]. No-op unless a prior start
+/// tracked this call, so it is safe to invoke on every tool result: MCP results
+/// (tracked by `ObserverWrapper`, not here) are left untouched.
+async fn forward_internal_tool_completed(
+    event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+    task_id: Option<usize>,
+    tool_call_id: &str,
+    result: &str,
+    starts: &mut std::collections::HashMap<String, std::time::Instant>,
+) {
+    let Some(start) = starts.remove(tool_call_id) else {
+        return;
+    };
+    let Some(tx) = event_tx else { return };
+    let success = matches!(
+        crate::tool_error_detection::detect_tool_error(result),
+        crate::tool_error_detection::ToolResultStatus::Success
+    );
+    let _ = tx
+        .send(Ok(StreamItem::OrchestratorEvent(
+            OrchestratorEvent::ToolCallCompleted {
+                task_id,
+                tool_call_id: tool_call_id.to_string(),
+                success,
+                duration_ms: start.elapsed().as_millis() as u64,
+                result: result.to_string(),
+            },
+        )))
+        .await;
+}
+
 /// Spawn a task that forwards tool call events to the SSE stream.
 ///
 /// Listens on the observer's broadcast channel and converts `ToolEvent`s
@@ -288,7 +370,7 @@ pub struct Orchestrator {
     config: OrchestrationConfig,
 
     /// The underlying agent configuration (for creating workers)
-    agent_config: AgentConfig,
+    agent_config: AgentRuntimeConfig,
 
     /// Tool call observer for coordinator visibility into worker tool execution.
     /// Wired to emit OrchestratorEvent for real-time SSE streaming via spawn_tool_event_forwarder.
@@ -345,7 +427,7 @@ struct StreamCallParams<'a> {
 impl Orchestrator {
     /// Create a new orchestrator from configuration.
     pub async fn new(
-        agent_config: AgentConfig,
+        agent_config: AgentRuntimeConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let orchestration_config = agent_config.orchestration.clone().unwrap_or_default();
 
@@ -491,19 +573,18 @@ impl Orchestrator {
 
         // Create a modified config for workers with extension fields
         let mut worker_config = self.agent_config.clone();
+        let worker_cfg = worker_name.and_then(|name| self.config.workers.get(name));
 
         // Resolve per-worker LLM override (falls back to [agent.llm] when absent)
-        if let Some(override_llm) = worker_name
-            .and_then(|name| self.config.workers.get(name))
-            .and_then(|w| w.llm.as_ref())
-        {
+        if let Some(override_llm) = worker_cfg.and_then(|w| w.llm.as_ref()) {
             worker_config.llm = override_llm.clone();
         }
+
+        apply_worker_skills_override(&mut worker_config, worker_name);
 
         // Per-worker scratchpad override falls back to [agent.scratchpad].
         // Each worker gets a FRESH ContextBudget scoped to its effective LLM —
         // workers never share a budget.
-        let worker_cfg = worker_name.and_then(|name| self.config.workers.get(name));
         let effective_scratchpad = worker_cfg
             .and_then(|w| w.scratchpad.as_ref())
             .or(self.agent_config.agent.scratchpad.as_ref())
@@ -568,16 +649,17 @@ impl Orchestrator {
                     &[super::config::WORKER_PREAMBLE_TEMPLATE, worker_preamble],
                 ) + mcp_tool_tokens;
 
-                // Hold the persistence lock only long enough to copy iteration_path
-                // (sync method). Drop the guard before any .await on storage.
-                let iter_dir = {
+                let (iter_dir, read_root) = {
                     let persistence = self.persistence.lock().await;
-                    persistence.iteration_path()
+                    let run_dir = persistence.run_path().to_path_buf();
+                    let read_root = run_dir.parent().map(|p| p.to_path_buf()).unwrap_or(run_dir);
+                    (persistence.iteration_path(), read_root)
                 };
 
                 let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
                     sp_cfg,
                     storage_dir: &iter_dir,
+                    read_root: Some(&read_root),
                     scratchpad_tool_map,
                     context_window,
                     initial_used,
@@ -600,6 +682,46 @@ impl Orchestrator {
         let mut wrappers: Vec<Arc<dyn ToolWrapper>> = vec![observer_wrapper, duplicate_guard];
         wrappers.extend(scratchpad_tools);
         wrappers.push(persistence_wrapper);
+
+        // HITL config gate. When `[hitl]` is configured, gate matching worker
+        // tool calls behind the decision route, and pre-build the agent-callable
+        // `request_approval` tool with the same scope/route (attached by
+        // `add_all_tools` via `hitl_request_approval_tool`). The gate is composed
+        // FIRST so its `pre_call` runs before every other wrapper and a denial
+        // short-circuits the call — `ComposedWrapper::pre_call` iterates the vec
+        // front-to-back. The gate only implements `pre_call`, so prepending it
+        // leaves the documented `transform_output` ordering above untouched.
+        if let Some(hitl) = worker_config.hitl.clone() {
+            let (run_id_str, session_id_owned) = {
+                let p = self.persistence.lock().await;
+                (p.run_id().to_string(), p.session_id().map(String::from))
+            };
+            let run_id = run_id_str.parse::<super::RunId>().map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("HITL: orchestration run id '{run_id_str}' is not a valid UUID: {e}")
+                        .into()
+                },
+            )?;
+            let scope = crate::hitl::AgentScope::Worker {
+                run_id,
+                task: super::TaskIdentity::new(task_id, worker_name.map(String::from)),
+                session_id: session_id_owned.map(crate::config::SessionId::new),
+            };
+            let request_id = worker_config.request_id.clone().unwrap_or_default();
+            let gate = Arc::new(crate::hitl::HitlApprovalWrapper::new(
+                hitl.patterns.clone(),
+                hitl.route.clone(),
+                scope.clone(),
+                request_id.clone(),
+            ));
+            wrappers.insert(0, gate);
+            worker_config.hitl_request_approval_tool = Some(crate::hitl::RequestApprovalTool::new(
+                hitl.route.clone(),
+                scope,
+                request_id,
+            ));
+        }
+
         let wrapper: Arc<dyn ToolWrapper> = Arc::new(ComposedWrapper::new(wrappers));
 
         // Configure worker based on assignment
@@ -655,7 +777,8 @@ impl Orchestrator {
                 )
             }));
         } else {
-            worker_config.preamble_override = Some(self.config.build_worker_preamble());
+            worker_config.preamble_override =
+                Some(super::config::build_worker_preamble(&self.config));
             let orchestrator_id_copy = self.orchestrator_id.clone();
 
             // Orchestrator provides context factory with task metadata
@@ -712,6 +835,14 @@ impl Orchestrator {
             && let Some(ref mut preamble) = worker_config.preamble_override
         {
             preamble.push_str(scratchpad::SCRATCHPAD_PREAMBLE);
+        }
+
+        // Workers bypass Agent::build's catalog append (their preamble is the
+        // worker template override), so the skill catalog lands here instead.
+        if let Some(catalog) = crate::skill_tool::render_skill_catalog(&worker_config.agent.skills)
+            && let Some(ref mut preamble) = worker_config.preamble_override
+        {
+            preamble.push_str(&catalog);
         }
 
         tracing::debug!(
@@ -827,7 +958,6 @@ impl Orchestrator {
         use crate::provider_agent::{
             CompletionResponse, StreamedAssistantContent, StreamedUserContent,
         };
-        use crate::tool_error_detection::{ToolResultStatus, detect_tool_error};
         use futures::StreamExt;
         use rig::completion::Usage;
         use std::collections::HashMap;
@@ -848,13 +978,12 @@ impl Orchestrator {
                 output_tokens: 0,
                 total_tokens: 0,
             };
-            // Track scratchpad-tool start times so the matching ToolResult
-            // can compute a duration. Membership also gates the ToolResult
-            // branch — only IDs we emitted a `ToolCallStarted` for are
-            // forwarded as `ToolCallCompleted`, preventing accidental
-            // double-emission for MCP tools (which the ObserverWrapper
-            // already covers).
-            let mut scratchpad_tool_starts: HashMap<String, std::time::Instant> = HashMap::new();
+            // Start times for tools forwarded manually here (skills, orchestration
+            // operations, and scratchpad tools when enabled) so the matching
+            // ToolResult can report a duration. Membership also gates completion:
+            // only IDs we started get completed, so MCP tools (covered by
+            // ObserverWrapper) are never double-emitted.
+            let mut internal_tool_starts: HashMap<String, std::time::Instant> = HashMap::new();
 
             while let Some(item) = stream.next().await {
                 match item {
@@ -891,65 +1020,31 @@ impl Orchestrator {
                         // Final reasoning block — already forwarded as deltas above.
                         // Skip to avoid double-emission.
                     }
-                    // Debug toggle: when `AURA_EMIT_SCRATCHPAD_TOOL_EVENTS` is on,
-                    // forward scratchpad exploration tool calls as
-                    // `OrchestratorEvent::ToolCallStarted` so they surface in
-                    // `aura.orchestrator.tool_call_started`. MCP tools are
-                    // intentionally NOT forwarded here — the orchestrator's
-                    // `ObserverWrapper` already covers them via the observer
-                    // broadcast channel, and forwarding them again would
-                    // double-emit.
+                    // Forward calls to the non-MCP tools ObserverWrapper does not
+                    // cover: skills and orchestration operations always, scratchpad
+                    // tools only when the debug flag is on. The matching completion
+                    // is emitted from the ToolResult arm below.
                     Ok(StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(
                         ref tc,
-                    ))) if emit_scratchpad_events && scratchpad::is_internal_tool(&tc.name) => {
-                        if let Some(tx) = event_tx {
-                            scratchpad_tool_starts.insert(tc.id.clone(), std::time::Instant::now());
-                            let arguments: serde_json::Value = serde_json::from_str(&tc.arguments)
-                                .unwrap_or(serde_json::json!({}));
-                            let (task_id, worker_id) = match stream_context.as_ref() {
-                                Some(w) => (Some(w.task_id), w.worker_id.to_string()),
-                                None => (None, "main".to_string()),
-                            };
-                            let _ = tx
-                                .send(Ok(StreamItem::OrchestratorEvent(
-                                    OrchestratorEvent::ToolCallStarted {
-                                        task_id,
-                                        tool_call_id: tc.id.clone(),
-                                        tool_name: tc.name.clone(),
-                                        worker_id,
-                                        arguments,
-                                    },
-                                )))
-                                .await;
-                        }
-                    }
-                    // Companion to the ToolCall branch above. Membership in
-                    // `scratchpad_tool_starts` gates emission so MCP results
-                    // (already covered by `ObserverWrapper`) don't duplicate.
-                    Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(ref tr)))
-                        if emit_scratchpad_events
-                            && scratchpad_tool_starts.contains_key(&tr.id) =>
+                    ))) if scratchpad::should_forward_tool_event(
+                        &tc.name,
+                        emit_scratchpad_events,
+                    ) =>
                     {
-                        if let Some(tx) = event_tx {
-                            let duration_ms = scratchpad_tool_starts
-                                .remove(&tr.id)
-                                .map(|start| start.elapsed().as_millis() as u64)
-                                .unwrap_or(0);
-                            let task_id = stream_context.as_ref().map(|w| w.task_id);
-                            let success =
-                                matches!(detect_tool_error(&tr.result), ToolResultStatus::Success);
-                            let _ = tx
-                                .send(Ok(StreamItem::OrchestratorEvent(
-                                    OrchestratorEvent::ToolCallCompleted {
-                                        task_id,
-                                        tool_call_id: tr.id.clone(),
-                                        success,
-                                        duration_ms,
-                                        result: tr.result.clone(),
-                                    },
-                                )))
-                                .await;
-                        }
+                        let (task_id, worker_id) = match stream_context.as_ref() {
+                            Some(w) => (Some(w.task_id), w.worker_id),
+                            None => (None, "main"),
+                        };
+                        forward_internal_tool_started(
+                            event_tx,
+                            task_id,
+                            worker_id,
+                            &tc.id,
+                            &tc.name,
+                            &tc.arguments,
+                            &mut internal_tool_starts,
+                        )
+                        .await;
                     }
                     Ok(StreamItem::Final(info)) => {
                         content = info.content;
@@ -971,6 +1066,17 @@ impl Orchestrator {
                     }
                     Err(e) => return Err(e),
                     Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(ref tr))) => {
+                        // No-op unless a start was tracked above; emitting here (not
+                        // in a dedicated arm) keeps the decision short-circuit intact
+                        // for tools like submit_result.
+                        forward_internal_tool_completed(
+                            event_tx,
+                            stream_context.as_ref().map(|w| w.task_id),
+                            &tr.id,
+                            &tr.result,
+                            &mut internal_tool_starts,
+                        )
+                        .await;
                         tracing::debug!(
                             "{}: tool result received (id={}, call_id={})",
                             phase,
@@ -1041,6 +1147,7 @@ impl Orchestrator {
         };
         use futures::StreamExt;
         use rig::completion::Usage;
+        use std::collections::HashMap;
 
         let StreamCallParams {
             prompt,
@@ -1049,6 +1156,7 @@ impl Orchestrator {
             event_tx,
         } = params;
         let timeout_secs = self.config.per_call_timeout_secs();
+        let emit_scratchpad_events = scratchpad::emit_scratchpad_tool_events_enabled();
         let stream_future = async {
             let mut stream = agent
                 .stream_chat_with_depth(prompt, history, agent.max_depth)
@@ -1059,6 +1167,10 @@ impl Orchestrator {
                 output_tokens: 0,
                 total_tokens: 0,
             };
+            // The coordinator is not ObserverWrapped, so forward the same non-MCP
+            // tool calls a worker does (skills, orchestration operations), attributed
+            // to the main agent.
+            let mut internal_tool_starts: HashMap<String, std::time::Instant> = HashMap::new();
 
             while let Some(item) = stream.next().await {
                 match item {
@@ -1085,8 +1197,36 @@ impl Orchestrator {
                                 .await;
                         }
                     }
+                    // Forward non-MCP tool calls (skills, orchestration operations)
+                    // so coordinator skill use surfaces over SSE like a worker's.
+                    Ok(StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(
+                        ref tc,
+                    ))) if scratchpad::should_forward_tool_event(
+                        &tc.name,
+                        emit_scratchpad_events,
+                    ) =>
+                    {
+                        forward_internal_tool_started(
+                            event_tx,
+                            None,
+                            "main",
+                            &tc.id,
+                            &tc.name,
+                            &tc.arguments,
+                            &mut internal_tool_starts,
+                        )
+                        .await;
+                    }
                     // Tool result — check decision, short-circuit (fixes ReAct loop waste)
                     Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(ref tr))) => {
+                        forward_internal_tool_completed(
+                            event_tx,
+                            None,
+                            &tr.id,
+                            &tr.result,
+                            &mut internal_tool_starts,
+                        )
+                        .await;
                         tracing::debug!(
                             "{}: tool result received (id={}, call_id={})",
                             phase,
@@ -1132,7 +1272,7 @@ impl Orchestrator {
                         return Err(format!("{}: {}", phase, e).into());
                     }
                     Err(e) => return Err(e),
-                    _ => {} // ToolCall, ToolCallDelta — rig handles execution
+                    _ => {} // ToolCall (non-forwarded), ToolCallDelta — rig handles execution
                 }
             }
             Ok(CompletionResponse { content, usage })
@@ -1170,8 +1310,12 @@ impl Orchestrator {
              Analyze this user query and decide on the best approach.\n\n\
              USER QUERY: {query}{worker_section}\n\n\
              You have three routing tools. Call EXACTLY ONE (do not call more than one):\n\n\
-             1. **respond_directly** — For simple factual questions answerable from general knowledge.\n\
-                NEVER use for queries about system data, logs, metrics, or anything requiring tools.\n\n\
+             1. **respond_directly** — For simple factual questions answerable from general knowledge, \
+                OR when the relevant workers have no tools configured (tools show \"none configured\") \
+                and the query requires external data. In that case, explain the limitation and suggest \
+                configuring MCP servers.\n\
+                Do not use for queries about system data, logs, metrics, or anything requiring tools \
+                when workers DO have tools available.\n\n\
              2. **create_plan** — For queries requiring tool execution, data gathering, or multi-step analysis.\n\
                 When uncertain, choose create_plan only if tool execution or multi-step work is genuinely required; otherwise choose respond_directly.\n\n\
              3. **request_clarification** — For genuinely ambiguous queries where intent is unclear.\n\
@@ -1586,7 +1730,10 @@ Each worker has specialized capabilities. Assign tasks to the most appropriate w
             let tool_list = self.format_tool_list(&tools, max_tools);
 
             let section = if tool_list.is_empty() {
-                format!("## {}\n{}", name, config.description)
+                format!(
+                    "## {}\n{}\nTools: (none configured — this worker cannot query external systems)",
+                    name, config.description
+                )
             } else {
                 format!("## {}\n{}\nTools: {}", name, config.description, tool_list)
             };
@@ -1712,9 +1859,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
             }
         }
 
-        // Collect from legacy tool definitions (rmcp::model::Tool)
-        for (tool, _) in &mcp_manager.tool_definitions {
-            names.push(tool.name.to_string());
+        // Collect from STDIO tools
+        for tools in mcp_manager.stdio_tools.values() {
+            for tool in tools {
+                names.push(tool.name.to_string());
+            }
         }
 
         // Remove duplicates while preserving order
@@ -1755,10 +1904,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
             }
         }
 
-        // Collect from legacy tool definitions (same rmcp::model::Tool type)
-        for (tool, _) in &mcp_manager.tool_definitions {
-            let schema_value = serde_json::Value::Object((*tool.input_schema).clone());
-            schemas.insert(tool.name.to_string(), schema_value);
+        // Collect from STDIO tools
+        for tools in mcp_manager.stdio_tools.values() {
+            for tool in tools {
+                let schema_value = serde_json::Value::Object((*tool.input_schema).clone());
+                schemas.insert(tool.name.to_string(), schema_value);
+            }
         }
 
         schemas
@@ -1839,10 +1990,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 }
             }
 
-            // Collect from legacy tool definitions
-            for (tool, _) in &mcp_manager.tool_definitions {
-                if let Some(ref desc) = tool.description {
-                    descriptions.insert(tool.name.to_string(), desc.to_string());
+            // Collect from STDIO tools
+            for tools in mcp_manager.stdio_tools.values() {
+                for tool in tools {
+                    if let Some(ref desc) = tool.description {
+                        descriptions.insert(tool.name.to_string(), desc.to_string());
+                    }
                 }
             }
         }
@@ -1873,6 +2026,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         preamble: &str,
         temperature: Option<f64>,
         additional_params: Option<serde_json::Value>,
+        max_tokens: Option<u64>,
         tools: CoordinatorTools,
     ) -> rig::agent::Agent<M> {
         let mut builder = rig::agent::AgentBuilder::new(completion_model);
@@ -1882,6 +2036,9 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
         if let Some(params) = additional_params {
             builder = builder.additional_params(params);
+        }
+        if let Some(max) = max_tokens {
+            builder = builder.max_tokens(max);
         }
         let mut state = BuilderState::Initial(builder);
         if let Some(list_tools) = tools.list_tools {
@@ -1901,6 +2058,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
         if let Some(list_prior_runs) = tools.list_prior_runs {
             state = state.add_tool(list_prior_runs);
+        }
+        if let Some(toolset) = tools.skill_tools {
+            state = state.add_tool(toolset.load);
+            state = state.add_tool(toolset.read_file);
         }
         state.build()
     }
@@ -1946,11 +2107,16 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // Build coordinator preamble: orchestration framework template + user system prompt
         let include_history_tools = self.config.memory_dir().is_some()
             && self.persistence.lock().await.session_id().is_some();
-        let mut preamble = self.config.build_coordinator_preamble(
+        let mut preamble = super::config::build_coordinator_preamble(
             self.agent_config.effective_preamble(),
             include_recon_tools,
             include_history_tools,
         );
+        if let Some(catalog) =
+            crate::skill_tool::render_skill_catalog(&self.agent_config.agent.skills)
+        {
+            preamble.push_str(&catalog);
+        }
         let temperature = self.agent_config.llm.temperature();
 
         // Filter vector stores for coordinator (if any configured)
@@ -2038,6 +2204,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             } else {
                 None
             },
+            skill_tools: crate::skill_tool::SkillToolset::new(&self.agent_config.agent.skills),
         };
 
         let provider_agent = self
@@ -2045,6 +2212,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 &preamble,
                 temperature,
                 self.agent_config.llm.additional_params(),
+                self.agent_config.llm.max_tokens(),
                 coordinator_tools,
             )
             .await?;
@@ -2084,6 +2252,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         preamble: &str,
         temperature: Option<f64>,
         additional_params: Option<serde_json::Value>,
+        max_tokens: Option<u64>,
         tools: CoordinatorTools,
     ) -> Result<ProviderAgent, Box<dyn std::error::Error + Send + Sync>> {
         match &self.agent_config.llm {
@@ -2108,6 +2277,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     preamble,
                     temperature,
                     additional_params,
+                    max_tokens,
                     tools,
                 )))
             }
@@ -2131,6 +2301,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     preamble,
                     temperature,
                     additional_params,
+                    max_tokens,
                     tools,
                 )))
             }
@@ -2162,6 +2333,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     preamble,
                     temperature,
                     additional_params,
+                    max_tokens,
                     tools,
                 )))
             }
@@ -2185,6 +2357,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     preamble,
                     temperature,
                     additional_params,
+                    max_tokens,
                     tools,
                 )))
             }
@@ -2203,6 +2376,31 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     preamble,
                     temperature,
                     additional_params,
+                    max_tokens,
+                    tools,
+                )))
+            }
+            LlmConfig::OpenRouter {
+                api_key,
+                model,
+                base_url,
+                ..
+            } => {
+                let mut cb = rig::providers::openrouter::Client::<reqwest::Client>::builder()
+                    .api_key(api_key);
+                if let Some(url) = base_url {
+                    cb = cb.base_url(url);
+                }
+                let cm = cb
+                    .build()
+                    .map_err(|e| format!("Failed to build OpenRouter coordinator: {}", e))?
+                    .completion_model(model);
+                Ok(ProviderAgent::OpenRouter(Self::build_agent_with_tools(
+                    cm,
+                    preamble,
+                    temperature,
+                    additional_params,
+                    max_tokens,
                     tools,
                 )))
             }
@@ -2217,7 +2415,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
     /// passthrough tools — see `create_worker` for the rationale.
     async fn build_worker_provider_agent(
         &self,
-        worker_config: &AgentConfig,
+        worker_config: &AgentRuntimeConfig,
     ) -> Result<(ProviderAgent, String), Box<dyn std::error::Error + Send + Sync>> {
         let preamble = worker_config.effective_preamble();
         let temperature = worker_config.llm.temperature();
@@ -2394,6 +2592,37 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 let state = Agent::add_all_tools(state, worker_config, &shared_mcp, vec![]).await?;
                 Ok((ProviderAgent::Ollama(state.build()), model.clone()))
             }
+            LlmConfig::OpenRouter {
+                api_key,
+                model,
+                base_url,
+                additional_params,
+                ..
+            } => {
+                let mut cb = rig::providers::openrouter::Client::<reqwest::Client>::builder()
+                    .api_key(api_key);
+                if let Some(url) = base_url {
+                    cb = cb.base_url(url);
+                }
+                let cm = cb
+                    .build()
+                    .map_err(|e| format!("Failed to build OpenRouter worker: {}", e))?
+                    .completion_model(model);
+                let mut builder = rig::agent::AgentBuilder::new(cm);
+                builder = builder.preamble(preamble);
+                if let Some(temp) = temperature {
+                    builder = builder.temperature(temp);
+                }
+                if let Some(max) = worker_config.llm.max_tokens() {
+                    builder = builder.max_tokens(max);
+                }
+                if let Some(params) = additional_params {
+                    builder = builder.additional_params(params.clone());
+                }
+                let state = BuilderState::Initial(builder);
+                let state = Agent::add_all_tools(state, worker_config, &shared_mcp, vec![]).await?;
+                Ok((ProviderAgent::OpenRouter(state.build()), model.clone()))
+            }
         }
     }
 
@@ -2404,17 +2633,18 @@ Assign tasks to the worker whose tools best match the required operations."#,
     /// dependencies complete in subsequent iterations.
     ///
     /// Each worker receives the plan goal (not the raw query) to understand context.
+    ///
+    /// Returns the aggregate task-compute time (sum of per-task wall durations
+    /// across all waves), used for the iteration's phase-timing breakdown.
     async fn execute(
         &self,
         plan: &mut Plan,
         event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
-    ) -> Result<(), StreamError> {
+    ) -> Result<u64, StreamError> {
         use futures::StreamExt;
         use futures::stream::FuturesUnordered;
 
-        // Capture the plan goal to pass to each worker
-        let plan_goal = plan.goal.clone();
-
+        let mut task_compute_ms: u64 = 0;
         while !plan.is_finished() {
             // Collect ready tasks with their context and worker assignment
             // Tuple: (task_id, description, context, worker_name)
@@ -2466,31 +2696,28 @@ Assign tasks to the worker whose tools best match the required operations."#,
             }
 
             // Execute all ready tasks in parallel using FuturesUnordered
-            // Each task receives the plan goal for context
-            let goal = plan_goal.clone();
             let mut futures: FuturesUnordered<_> = ready_tasks
                 .into_iter()
-                .map(|(task_id, task_desc, task_context, worker_name)| {
-                    let goal = goal.clone();
-                    async move {
+                .map(
+                    |(task_id, task_desc, task_context, worker_name)| async move {
                         let start_time = Instant::now();
                         let params = TaskExecutionParams {
                             task_description: &task_desc,
                             task_context: &task_context,
                             worker_name: worker_name.as_deref(),
-                            plan_goal: &goal,
                         };
                         let result = self.execute_task(task_id, &params, Some(event_tx)).await;
                         let duration_ms = start_time.elapsed().as_millis() as u64;
                         (task_id, result, duration_ms, worker_name, task_desc)
-                    }
-                })
+                    },
+                )
                 .collect();
 
             // Collect results as they complete and update plan
             while let Some((task_id, result, duration_ms, worker_name, task_desc)) =
                 futures.next().await
             {
+                task_compute_ms += duration_ms;
                 match result {
                     Ok(exec_result) => {
                         let final_result = self
@@ -2570,7 +2797,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             }
         }
 
-        Ok(())
+        Ok(task_compute_ms)
     }
 
     /// Collect failed tasks from this iteration into failure records.
@@ -2706,7 +2933,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
             task_description,
             task_context,
             worker_name,
-            plan_goal,
         } = params;
 
         {
@@ -2725,7 +2951,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
             .unwrap_or_default();
         let base_worker_prompt =
             super::templates::render_worker_task_prompt(&super::templates::WorkerTaskVars {
-                orchestration_goal: plan_goal,
                 context: &context_str,
                 your_task: task_description,
             });
@@ -3262,6 +3487,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
 
         // Set iteration for initial planning (journal reads this via AtomicUsize)
         self.current_iteration.store(1, Ordering::Relaxed);
+        // Planning latency: prompt → plan created (includes correction retries).
+        // Spans the whole planning call, so any planning-correction retries
+        // inside plan_with_routing are counted in planning_ms.
+        let planning_start = Instant::now();
         let (response, _prompt, _coordinator_text) = self
             .plan_with_routing(
                 query,
@@ -3271,6 +3500,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 Some(&event_tx),
             )
             .await?;
+        let initial_planning_ms = planning_start.elapsed().as_millis() as u64;
 
         let result = match response {
             PlanningResponse::Direct {
@@ -3333,6 +3563,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     &mut coordinator_state,
                     event_tx,
                     orchestration_start,
+                    initial_planning_ms,
                 )
                 .await
             }
@@ -3354,6 +3585,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
     /// Budget enforcement: at each iteration boundary, checks whether remaining
     /// wall-clock time is less than `per_call_timeout_secs`. If so, returns the
     /// best available result instead of starting a new iteration.
+    #[allow(clippy::too_many_arguments)]
     async fn run_orchestration_loop(
         &self,
         query: &str,
@@ -3362,11 +3594,17 @@ Assign tasks to the worker whose tools best match the required operations."#,
         coordinator_state: &mut CoordinatorState,
         event_tx: tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
         orchestration_start: Instant,
+        initial_planning_ms: u64,
     ) -> Result<String, StreamError> {
         let mut iteration = 0;
         let mut previous_context: Option<IterationContext> = None;
         let mut plan = initial_plan;
         let mut failure_history: Vec<FailedTaskRecord> = Vec::new();
+        // Planning latency for the next iteration. The first iteration uses the
+        // initial planning call; replanned iterations inherit the prior
+        // iteration's continuation-decision latency (that call produced the
+        // plan being executed).
+        let mut planning_ms = initial_planning_ms;
 
         let final_result = loop {
             iteration += 1;
@@ -3381,6 +3619,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     previous_context.as_ref(),
                     &event_tx,
                     orchestration_start,
+                    planning_ms,
                     &mut failure_history,
                 )
                 .await?
@@ -3389,9 +3628,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 IterationOutcome::Continue {
                     new_plan,
                     previous_context: pc,
+                    planning_ms: next_planning_ms,
                 } => {
                     plan = new_plan;
                     previous_context = pc;
+                    planning_ms = next_planning_ms;
                 }
             }
         };
@@ -3408,6 +3649,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
             orchestration.task_count = tracing::field::Empty,
             orchestration.post_execute_decision = tracing::field::Empty,
             orchestration.decision_latency_seconds = tracing::field::Empty,
+            orchestration.planning_ms = planning_ms,
+            orchestration.execution_ms = tracing::field::Empty,
+            orchestration.task_compute_ms = tracing::field::Empty,
+            orchestration.tool_ms = tracing::field::Empty,
         )
     )]
     async fn run_iteration(
@@ -3420,9 +3665,13 @@ Assign tasks to the worker whose tools best match the required operations."#,
         previous_context: Option<&IterationContext>,
         event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
         orchestration_start: Instant,
+        planning_ms: u64,
         failure_history: &mut Vec<FailedTaskRecord>,
     ) -> Result<IterationOutcome, StreamError> {
         let elapsed = orchestration_start.elapsed().as_secs_f64();
+        // Execution span: plan ready → continuation-prompt entrypoint. Covers
+        // worker waves, persistence drain, and result consolidation.
+        let execution_start = Instant::now();
 
         tracing::info!(
             "Starting iteration {}/{} (elapsed={:.1}s, per_call_timeout={}s)",
@@ -3452,10 +3701,13 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // ----------------------------------------------------------------
         // EXECUTE: Run workers on tasks (parallel when possible)
         // ----------------------------------------------------------------
-        if let Err(e) = self.execute(&mut plan, event_tx).await {
-            self.write_run_manifest(&plan, iteration).await;
-            return Err(e);
-        }
+        let task_compute_ms = match self.execute(&mut plan, event_tx).await {
+            Ok(ms) => ms,
+            Err(e) => {
+                self.write_run_manifest(&plan, iteration, None).await;
+                return Err(e);
+            }
+        };
         let new_failure_start = failure_history.len();
         failure_history.extend(Self::collect_iteration_failures(&plan, iteration));
         let this_iteration_failures = &failure_history[new_failure_start..];
@@ -3535,7 +3787,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     this_iteration_failures.len(),
                     summary
                 );
-                self.write_run_manifest(&plan, iteration).await;
+                self.write_run_manifest(&plan, iteration, None).await;
                 return Err(format!(
                     "Provider error: all tasks failed due to provider issues (not retryable via replan):\n{}",
                     summary
@@ -3571,6 +3823,27 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // paid for instead of an empty response.
         // ----------------------------------------------------------------
         let tool_traces = self.load_tool_traces_for_plan(&plan).await;
+
+        // Phase timings for this iteration. `execution_ms` is the wall-clock
+        // from plan-ready to here (the continuation-prompt entrypoint);
+        // `tool_ms` is the aggregate tool-execution time within it, so
+        // `execution_ms - tool_ms` approximates LLM-thinking time.
+        let tool_ms: u64 = tool_traces
+            .values()
+            .flat_map(|entries| entries.iter())
+            .map(|e| e.duration_ms)
+            .sum();
+        let timings = IterationTimings {
+            planning_ms,
+            execution_ms: execution_start.elapsed().as_millis() as u64,
+            task_compute_ms,
+            tool_ms,
+        };
+        let current_span = tracing::Span::current();
+        current_span.record("orchestration.execution_ms", timings.execution_ms);
+        current_span.record("orchestration.task_compute_ms", timings.task_compute_ms);
+        current_span.record("orchestration.tool_ms", timings.tool_ms);
+
         let post_execute_ctx = IterationContext::new(
             iteration,
             plan.clone(),
@@ -3590,7 +3863,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
             )
             .await;
 
-        let decision_latency = decision_start.elapsed().as_secs_f64();
+        let decision_elapsed = decision_start.elapsed();
+        let decision_latency = decision_elapsed.as_secs_f64();
+        // The continuation decision call doubles as the planning step for the
+        // next iteration when it returns a new plan, so carry its latency
+        // forward as that iteration's `planning_ms`.
+        let decision_latency_ms = decision_elapsed.as_millis() as u64;
         tracing::Span::current().record("orchestration.decision_latency_seconds", decision_latency);
 
         match routing {
@@ -3620,6 +3898,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         will_replan: false,
                         reasoning: String::new(),
                         gaps: vec![],
+                        timings,
                     },
                 )
                 .await;
@@ -3629,8 +3908,13 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     orchestration_start.elapsed().as_secs_f64(),
                     decision_latency,
                 );
-                self.write_run_manifest_with_summary(&plan, iteration, response_summary)
-                    .await;
+                self.write_run_manifest_with_summary(
+                    &plan,
+                    iteration,
+                    response_summary,
+                    Some(timings),
+                )
+                .await;
                 Ok(IterationOutcome::FinalResult(response))
             }
             Ok((
@@ -3662,6 +3946,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         will_replan: false,
                         reasoning: String::new(),
                         gaps: vec![],
+                        timings,
                     },
                 )
                 .await;
@@ -3671,7 +3956,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     orchestration_start.elapsed().as_secs_f64(),
                     decision_latency,
                 );
-                self.write_run_manifest(&plan, iteration).await;
+                self.write_run_manifest(&plan, iteration, Some(timings))
+                    .await;
                 Ok(IterationOutcome::FinalResult(question))
             }
             Ok((resp @ PlanningResponse::StepsPlan { .. }, _, _)) => {
@@ -3696,10 +3982,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             will_replan: false,
                             reasoning: "Replan budget exhausted".to_string(),
                             gaps: vec![],
+                            timings,
                         },
                     )
                     .await;
-                    self.write_run_manifest(&plan, iteration).await;
+                    self.write_run_manifest(&plan, iteration, Some(timings))
+                        .await;
                     return Ok(IterationOutcome::FinalResult(raw));
                 }
 
@@ -3729,6 +4017,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         will_replan: true,
                         reasoning: String::new(),
                         gaps: vec![],
+                        timings,
                     },
                 )
                 .await;
@@ -3763,6 +4052,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 Ok(IterationOutcome::Continue {
                     new_plan,
                     previous_context: new_previous_context,
+                    planning_ms: decision_latency_ms,
                 })
             }
             // Post-execute coordinator call errored before routing (timeout,
@@ -3795,10 +4085,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         will_replan: false,
                         reasoning: note,
                         gaps: vec![],
+                        timings,
                     },
                 )
                 .await;
-                self.write_run_manifest(&plan, iteration).await;
+                self.write_run_manifest(&plan, iteration, Some(timings))
+                    .await;
                 Ok(IterationOutcome::FinalResult(raw))
             }
         }
@@ -3864,8 +4156,16 @@ Assign tasks to the worker whose tools best match the required operations."#,
 
     /// Called at the end of `run_orchestration_loop()` on all exit paths.
     /// Errors are logged but not propagated — manifest is observability, not control flow.
-    async fn write_run_manifest(&self, plan: &Plan, iterations: usize) {
-        self.write_run_manifest_with_summary(plan, iterations, None)
+    ///
+    /// `timings` carries the final iteration's phase timings when available
+    /// (`None` for paths that failed before the timed consolidation step).
+    async fn write_run_manifest(
+        &self,
+        plan: &Plan,
+        iterations: usize,
+        timings: Option<IterationTimings>,
+    ) {
+        self.write_run_manifest_with_summary(plan, iterations, None, timings)
             .await;
     }
 
@@ -3874,6 +4174,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         plan: &Plan,
         iterations: usize,
         response_summary: Option<String>,
+        timings: Option<IterationTimings>,
     ) {
         use super::persistence::{
             ArtifactEntry, ErrorContext, RunManifest, RunStatus, TaskSummary, ToolTraceEntry,
@@ -3987,6 +4288,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             response_summary,
             task_summaries,
             artifact_paths,
+            phase_timings: timings,
         };
 
         if let Err(e) = persistence.write_manifest(&manifest).await {
@@ -4023,6 +4325,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             response_summary,
             task_summaries: vec![],
             artifact_paths: vec![],
+            phase_timings: None,
         };
 
         if let Err(e) = persistence.write_manifest(&manifest).await {
@@ -4182,6 +4485,7 @@ mod tests {
                 turn_depth: None,
                 llm: None,
                 scratchpad: None,
+                skills: None,
             },
         );
         workers.insert(
@@ -4194,6 +4498,7 @@ mod tests {
                 turn_depth: None,
                 llm: None,
                 scratchpad: None,
+                skills: None,
             },
         );
 
@@ -4258,6 +4563,7 @@ mod tests {
                 turn_depth: None,
                 llm: None,
                 scratchpad: None,
+                skills: None,
             },
         );
 
@@ -4272,6 +4578,7 @@ mod tests {
                 turn_depth: None,
                 llm: None,
                 scratchpad: None,
+                skills: None,
             },
         );
 
@@ -4286,6 +4593,7 @@ mod tests {
                 turn_depth: None,
                 llm: None,
                 scratchpad: None,
+                skills: None,
             },
         );
 
@@ -4419,6 +4727,7 @@ mod tests {
                 turn_depth: None,
                 llm: None,
                 scratchpad: None,
+                skills: None,
             },
         );
 
@@ -4903,74 +5212,6 @@ mod tests {
     }
 
     // ========================================================================
-    // Conversation context tool tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_conversation_context_large_n() {
-        use super::super::tools::get_conversation_context::{
-            GetConversationContextArgs, GetConversationContextTool,
-        };
-        use rig::completion::Message;
-        use rig::tool::Tool;
-
-        // last_n larger than history returns all messages
-        let history = Arc::new(vec![Message::user("hello"), Message::assistant("hi there")]);
-        let tool = GetConversationContextTool::new(history);
-        let result = tool
-            .call(GetConversationContextArgs {
-                last_n: Some(100),
-                max_chars: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.count, 2);
-    }
-
-    #[tokio::test]
-    async fn test_conversation_context_zero_n() {
-        use super::super::tools::get_conversation_context::{
-            GetConversationContextArgs, GetConversationContextTool,
-        };
-        use rig::completion::Message;
-        use rig::tool::Tool;
-
-        // last_n of 0 returns all messages
-        let history = Arc::new(vec![Message::user("hello"), Message::assistant("hi there")]);
-        let tool = GetConversationContextTool::new(history);
-        let result = tool
-            .call(GetConversationContextArgs {
-                last_n: Some(0),
-                max_chars: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.count, 2);
-    }
-
-    #[tokio::test]
-    async fn test_conversation_context_single_message() {
-        use super::super::tools::get_conversation_context::{
-            GetConversationContextArgs, GetConversationContextTool,
-        };
-        use rig::completion::Message;
-        use rig::tool::Tool;
-
-        let history = Arc::new(vec![Message::user("what is 2+2?")]);
-        let tool = GetConversationContextTool::new(history);
-        let result = tool
-            .call(GetConversationContextArgs {
-                last_n: None,
-                max_chars: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.count, 1);
-        assert_eq!(result.messages[0].role, "user");
-        assert!(result.messages[0].content.contains("2+2"));
-    }
-
-    // ========================================================================
     // categorize_failure_error tests
     // ========================================================================
 
@@ -5232,6 +5473,56 @@ mod tests {
         assert!(Orchestrator::should_short_circuit_provider_errors(
             &failures, 0
         ));
+    }
+
+    // ========================================================================
+    // Worker Skills Override Resolution Tests
+    // ========================================================================
+
+    /// Per-worker skills resolution (`apply_worker_skills_override`, called by
+    /// `create_worker`): the cloned AgentRuntimeConfig keeps `[agent.skills]`
+    /// unless the discovered `worker_skills` map carries an entry for the
+    /// worker; an explicit empty entry disables skills.
+    #[test]
+    fn test_worker_skills_override_resolution() {
+        use crate::config::{SkillConfig, SkillName, WorkerSkills};
+
+        let agent_skill = SkillConfig {
+            name: SkillName::new("agent-skill").unwrap(),
+            description: "Inherited from [agent.skills]".to_string(),
+            path: std::path::PathBuf::from("/skills/agent-skill"),
+        };
+        let worker_skill = SkillConfig {
+            name: SkillName::new("worker-skill").unwrap(),
+            description: "Worker-specific".to_string(),
+            path: std::path::PathBuf::from("/skills/worker-skill"),
+        };
+
+        let mut agent_config = crate::config::AgentRuntimeConfig::default();
+        agent_config.agent.skills = vec![agent_skill];
+        agent_config.worker_skills.insert(
+            "overriding".to_string(),
+            WorkerSkills::Override(vec![worker_skill]),
+        );
+        agent_config
+            .worker_skills
+            .insert("disabling".to_string(), WorkerSkills::Disable);
+
+        let resolve = |worker_name: &str| {
+            let mut worker_config = agent_config.clone();
+            super::apply_worker_skills_override(&mut worker_config, Some(worker_name));
+            worker_config.agent.skills
+        };
+
+        let inherited = resolve("inheriting");
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].name, "agent-skill");
+
+        let replaced = resolve("overriding");
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].name, "worker-skill");
+
+        assert!(resolve("disabling").is_empty());
     }
 
     // ========================================================================

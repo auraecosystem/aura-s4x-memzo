@@ -60,10 +60,10 @@
 //! the caller's span instead of creating its own `invoke_agent` span,
 //! keeping `agent.turn` as a direct child of `agent.stream`.
 //!
-//! The `aura-cli` standalone backend
+//! The `aura` standalone backend
 //! (`crates/aura-cli/src/backend/direct.rs`) wraps its
 //! `execute_completion` spawn with the same `agent.stream` instrumentation,
-//! so traces emitted from `aura-cli --standalone` produce the same shape as
+//! so traces emitted from `aura --standalone` produce the same shape as
 //! the web server's. The CLI does not emit the `chat_completions` /
 //! `streaming_completion` HTTP-infrastructure spans because it has no HTTP
 //! layer; those spans live on a separate trace in the server.
@@ -227,6 +227,14 @@ where
     }
 }
 
+/// Ensure aura_config warnings are always visible regardless of RUST_LOG setting.
+///
+/// This is important for operational warnings like duplicate skill detection
+/// that should never be silently filtered.
+fn ensure_aura_config_warnings(filter: EnvFilter) -> EnvFilter {
+    filter.add_directive("aura_config=warn".parse().unwrap())
+}
+
 // ---------------------------------------------------------------------------
 // OTel provider / layer / filter (only when feature = "otel")
 // ---------------------------------------------------------------------------
@@ -237,7 +245,7 @@ where
 /// Returns `None` when the env var is absent.
 ///
 /// Public so binaries that compose their own subscriber stack (e.g.
-/// `aura-cli` in standalone mode) can register the provider before attaching
+/// `aura` in standalone mode) can register the provider before attaching
 /// an `OpenTelemetryLayer`. Subsequent calls reuse the cached provider.
 #[cfg(feature = "otel")]
 pub fn init_otel_provider() -> Option<&'static TracerProvider> {
@@ -371,6 +379,7 @@ pub fn init_logging(debug: bool, verbose: bool, binary_name: &str) {
         // Default: Only binary-specific info level logging on console
         let console_filter = EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| format!("{binary_name}=info").into());
+        let console_filter = ensure_aura_config_warnings(console_filter);
 
         let registry =
             tracing_subscriber::registry().with(fmt::layer().with_filter(console_filter));

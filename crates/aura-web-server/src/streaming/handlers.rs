@@ -28,10 +28,10 @@ use super::types::{
 };
 use aura::stream_events::AuraStreamEvent;
 use aura::{
-    EventContext, OrchestrationStreamEvent, OrchestratorEvent, PASSTHROUGH_MARKER,
-    ProgressNotification, RequestCancellation, ResponseContent, StreamError, StreamItem,
-    StreamedAssistantContent, StreamedUserContent, StreamingAgent, ToolCall, ToolLifecycleEvent,
-    ToolResult, ToolUsageEvent, UsageState,
+    ApprovalLifecycleEvent, EventContext, OrchestrationStreamEvent, OrchestratorEvent,
+    PASSTHROUGH_MARKER, ProgressNotification, RequestCancellation, ResponseContent, StreamError,
+    StreamItem, StreamedAssistantContent, StreamedUserContent, StreamingAgent, ToolCall,
+    ToolLifecycleEvent, ToolResult, ToolUsageEvent, UsageState,
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
@@ -51,6 +51,8 @@ pub struct StreamingCallbacks {
     pub progress_rx: mpsc::Receiver<ProgressNotification>,
     /// Tool usage event receiver (for aura.tool_usage events from hook)
     pub tool_usage_rx: mpsc::Receiver<ToolUsageEvent>,
+    /// HITL approval lifecycle event receiver (always emitted, not gated by AURA_CUSTOM_EVENTS)
+    pub approval_event_rx: mpsc::Receiver<ApprovalLifecycleEvent>,
     /// Shared usage state for reading final usage at stream end
     pub usage_state: UsageState,
     /// Shared response content for OTel span recording at stream end
@@ -134,6 +136,24 @@ where
             callbacks.model_name,
             context_limit
         );
+
+        // Emit aura.mcp_status so clients can distinguish degraded/unavailable and available
+        // MCP servers. Skipped when no servers are configured (single-agent without MCP,
+        // orchestrator).
+        let mcp_servers = callbacks.agent.mcp_server_status();
+        if !mcp_servers.is_empty() {
+            let failed = mcp_servers.iter().filter(|s| s.status == "failed").count();
+            let mcp_status = AuraStreamEvent::mcp_status(mcp_servers, ctx.correlation.clone());
+            if tx
+                .send(Ok(Bytes::from(mcp_status.format_sse())))
+                .await
+                .is_err()
+            {
+                tracing::info!("Client disconnected during mcp_status emit");
+                return StreamTermination::Disconnected;
+            }
+            tracing::debug!("Emitted aura.mcp_status: {} failed server(s)", failed);
+        }
     }
 
     // Safety net timeout
@@ -254,6 +274,27 @@ where
                     };
                     if tx.send(Ok(Bytes::from(sse_event.format_sse()))).await.is_err() {
                         tracing::info!("Client disconnected during tool event");
+                        break StreamTermination::Disconnected;
+                    }
+                }
+            }
+
+            // HITL approval lifecycle events are protocol, not optional telemetry.
+            approval_event = callbacks.approval_event_rx.recv() => {
+                if let Some(approval_event) = approval_event {
+                    let event = match approval_event {
+                        ApprovalLifecycleEvent::Requested(requested) => {
+                            AuraStreamEvent::ApprovalRequested(requested)
+                        }
+                        ApprovalLifecycleEvent::Pending(pending) => {
+                            AuraStreamEvent::ApprovalPending(pending)
+                        }
+                        ApprovalLifecycleEvent::Completed(completed) => {
+                            AuraStreamEvent::ApprovalCompleted(completed)
+                        }
+                    };
+                    if tx.send(Ok(Bytes::from(event.format_sse()))).await.is_err() {
+                        tracing::info!("Client disconnected during approval event");
                         break StreamTermination::Disconnected;
                     }
                 }
@@ -628,6 +669,22 @@ fn handle_stream_item(
                 agent_ctx,
                 ctx.correlation.clone(),
             );
+            vec![Bytes::from(event.format_sse())]
+        }
+        StreamItem::McpStatus(servers) => {
+            // Orchestration emits this mid-stream once its shared McpManager is
+            // built; the single-agent path emits the same event at stream start.
+            // Gated on custom events to match that path.
+            if !config.emit_custom_events {
+                return vec![];
+            }
+
+            let count = servers.len();
+            let failed = servers.iter().filter(|s| s.status == "failed").count();
+            tracing::debug!(
+                "aura.mcp_status (orchestration): {failed} failed server connections for {count} total servers"
+            );
+            let event = AuraStreamEvent::mcp_status(servers.clone(), ctx.correlation.clone());
             vec![Bytes::from(event.format_sse())]
         }
     }
@@ -1104,11 +1161,15 @@ fn handle_orchestrator_event(
             will_replan,
             reasoning,
             gaps,
+            timings,
         } => {
             tracing::debug!(
-                "Orchestrator: iteration {} complete (will_replan={})",
+                "Orchestrator: iteration {} complete (will_replan={}, planning={}ms, execution={}ms, tool={}ms)",
                 iteration,
-                will_replan
+                will_replan,
+                timings.planning_ms,
+                timings.execution_ms,
+                timings.tool_ms,
             );
             OrchestrationStreamEvent::iteration_complete(
                 *iteration,
@@ -1119,6 +1180,7 @@ fn handle_orchestrator_event(
                     Some(reasoning.to_string())
                 },
                 gaps.clone(),
+                *timings,
                 event_context,
             )
         }
@@ -1297,7 +1359,8 @@ fn build_final_chunk(ctx: &TurnContext, state: &TurnState) -> Vec<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aura::stream_events::{AgentContext, CorrelationContext, event_names};
+    use aura::stream_events::{AgentContext, CorrelationContext};
+    use aura_events::event_names;
 
     /// Verify handle_tool_call does NOT emit aura.tool_requested events directly.
     /// The aura.tool_requested event is emitted via StreamingRequestHook → tool_event_rx channel

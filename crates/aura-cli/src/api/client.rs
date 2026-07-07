@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 
 use crate::api::session::CHAT_SESSION_HEADER;
 use crate::api::types::{ChatCompletion, ChatRequest, Message, ModelList, ToolDefinition};
@@ -10,6 +10,42 @@ const SUMMARIZE_PROMPT: &str = "\
 You are a title generator. Given an assistant response, produce a single short \
 plain-text title (max 72 chars) that summarizes it. No markdown, no quotes, no \
 punctuation at the end. Just the title.";
+
+/// Apply common headers to a request: Content-Type, `Authorization: Bearer`
+/// (when [`AppConfig::api_key`] is set), and the user-supplied `extra_headers`.
+///
+/// If `session_id` is `Some`, attaches `x-chat-session-id` with that value and
+/// suppresses any same-named header from `extra_headers` (so the resolved
+/// value wins). Pass `None` for endpoints that don't participate in chat
+/// sessions (e.g. `/v1/models`, `/v1/approvals/{id}`).
+///
+/// Shared between [`ChatClient::build_request`] and
+/// [`crate::api::approval::ApprovalPoster::post_decision`] so auth policy
+/// changes land in one place.
+pub(crate) fn apply_common_headers(
+    config: &AppConfig,
+    builder: RequestBuilder,
+    session_id: Option<&str>,
+) -> RequestBuilder {
+    let mut req = builder.header("Content-Type", "application/json");
+
+    if let Some(ref key) = config.api_key {
+        req = req.bearer_auth(key);
+    }
+
+    for (name, value) in &config.extra_headers {
+        if session_id.is_some() && name.eq_ignore_ascii_case(CHAT_SESSION_HEADER) {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+
+    if let Some(sid) = session_id {
+        req = req.header(CHAT_SESSION_HEADER, sid);
+    }
+
+    req
+}
 
 /// Check if an error is a model-related error from the API (not found, missing, invalid).
 pub fn is_model_error(err: &anyhow::Error) -> bool {
@@ -34,43 +70,17 @@ impl ChatClient {
         }
     }
 
-    /// Build a request with common headers (Content-Type, auth, extra headers).
+    /// Build a request with common headers.
     ///
-    /// If `session_id` is `Some`, attaches `x-chat-session-id` with that value
-    /// and suppresses any same-named header from `extra_headers` (so the caller's
-    /// resolved value wins). If `None`, falls through and lets `extra_headers`
-    /// pass through unchanged (used for endpoints like `/v1/models` that don't
-    /// participate in chat sessions).
+    /// Delegates to [`apply_common_headers`] so chat and approval requests
+    /// share the same auth/header policy.
     fn build_request(
         &self,
         method: reqwest::Method,
         url: &str,
         session_id: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let mut req = self
-            .http
-            .request(method, url)
-            .header("Content-Type", "application/json");
-
-        if let Some(ref key) = self.config.api_key {
-            req = req.bearer_auth(key);
-        }
-
-        for (name, value) in &self.config.extra_headers {
-            // When a session_id is being injected, drop any user-supplied
-            // x-chat-session-id from extra_headers — the resolved value
-            // (which may itself originate from extra_headers) is authoritative.
-            if session_id.is_some() && name.eq_ignore_ascii_case(CHAT_SESSION_HEADER) {
-                continue;
-            }
-            req = req.header(name, value);
-        }
-
-        if let Some(sid) = session_id {
-            req = req.header(CHAT_SESSION_HEADER, sid);
-        }
-
-        req
+        apply_common_headers(&self.config, self.http.request(method, url), session_id)
     }
 
     pub async fn send_streaming(
@@ -190,6 +200,34 @@ impl ChatClient {
             .context("Failed to parse models response")?;
 
         Ok(model_list.data.into_iter().map(|m| m.id).collect())
+    }
+
+    /// Describe the connected server for the startup banner: the base URL and,
+    /// when the server advertises it via `/health`, its version. Best-effort —
+    /// an unreachable or older server (no `aura_version` field) yields just the
+    /// base URL. Uses a short timeout so startup never stalls on a dead server.
+    pub async fn connection_summary(&self) -> String {
+        let base = self.config.api_url.trim_end_matches('/').to_string();
+        match self.server_version().await {
+            Some(version) => format!("{base} (server v{version})"),
+            None => base,
+        }
+    }
+
+    /// Fetch the server's reported aura version from `/health`, or `None` if the
+    /// server is unreachable or doesn't report one.
+    async fn server_version(&self) -> Option<String> {
+        let response = self
+            .build_request(reqwest::Method::GET, &self.config.health_url(), None)
+            .timeout(std::time::Duration::from_millis(1500))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = response.json().await.ok()?;
+        body.get("aura_version")?.as_str().map(str::to_string)
     }
 }
 

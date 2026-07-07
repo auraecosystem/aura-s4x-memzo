@@ -1,7 +1,10 @@
-use aura::scratchpad::{ScratchpadConfig, ScratchpadToolEntry};
-use aura::{LlmConfig, lenient_int};
+use crate::lenient_bool;
+use crate::lenient_int;
+use crate::orchestration::OrchestrationConfig;
+use crate::scratchpad::{ScratchpadConfig, ScratchpadToolEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 
 /// Root configuration structure for our POC
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -20,309 +23,482 @@ pub struct Config {
     /// Orchestration mode configuration (multi-agent workflows)
     #[serde(default)]
     pub orchestration: Option<OrchestrationConfig>,
+    /// Human-in-the-loop approval gating. `None` (no `[hitl]` table) disables
+    /// it; presence of the table is the enable bit.
+    #[serde(default)]
+    pub hitl: Option<HitlConfig>,
 }
 
-/// Per-worker configuration for specialized workers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerConfig {
-    /// Short description for planning prompt.
-    pub description: String,
-    /// System prompt for this worker.
-    pub preamble: String,
-    /// Glob patterns for which MCP tools this worker gets access to.
-    #[serde(default)]
-    pub mcp_filter: Vec<String>,
-    /// Vector stores this worker has access to (explicit names).
-    #[serde(default)]
-    pub vector_stores: Vec<String>,
-    /// Per-worker turn depth limit (overrides [agent].turn_depth).
-    #[serde(default)]
-    pub turn_depth: Option<usize>,
-    /// Optional per-worker LLM override.
-    ///
-    /// When set, the worker uses this LLM configuration instead of inheriting
-    /// `[agent.llm]`. This enables mixed-model orchestration — e.g. using a
-    /// cheaper model for simple tasks and a stronger one for complex analysis.
-    /// `context_window` comes from the resolved LLM, so worker budget math is
-    /// scoped to whichever model the worker actually runs.
-    #[serde(default)]
-    pub llm: Option<LlmConfig>,
-    /// Per-worker override of `[agent.scratchpad]`. Parsed from
-    /// `[orchestration.worker.<name>.scratchpad]`.
-    #[serde(default)]
-    pub scratchpad: Option<ScratchpadConfig>,
-}
-
-/// Timeout configuration for orchestration (aura-config side).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TimeoutsConfig {
-    #[serde(default = "default_per_call_timeout_secs")]
-    pub per_call_timeout_secs: u64,
-}
-
-impl Default for TimeoutsConfig {
-    fn default() -> Self {
-        Self {
-            per_call_timeout_secs: default_per_call_timeout_secs(),
-        }
-    }
-}
-
-/// Artifact configuration for orchestration (aura-config side).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArtifactsConfig {
-    #[serde(default, alias = "memory_path")]
-    pub memory_dir: Option<String>,
-    #[serde(default = "default_result_artifact_threshold")]
-    pub result_artifact_threshold: usize,
-    #[serde(default = "default_result_summary_length")]
-    pub result_summary_length: usize,
-    #[serde(default = "default_session_history_turns")]
-    pub session_history_turns: usize,
-    #[serde(default = "default_persistence_drain_timeout_ms")]
-    pub persistence_drain_timeout_ms: u64,
-    #[serde(default = "default_tool_output_artifact_threshold")]
-    pub tool_output_artifact_threshold: usize,
-    #[serde(default = "default_tool_output_duration_threshold_ms")]
-    pub tool_output_duration_threshold_ms: u64,
-    #[serde(default)]
-    pub show_tool_reasoning_in_continuation: bool,
-    #[serde(default = "default_max_session_runs")]
-    pub max_session_runs: usize,
-}
-
-fn default_max_session_runs() -> usize {
-    20
-}
-
-fn default_session_history_turns() -> usize {
-    3
-}
-
-fn default_persistence_drain_timeout_ms() -> u64 {
-    2000
-}
-
-fn default_tool_output_artifact_threshold() -> usize {
-    500
-}
-
-fn default_tool_output_duration_threshold_ms() -> u64 {
-    5000
-}
-
-impl Default for ArtifactsConfig {
-    fn default() -> Self {
-        Self {
-            memory_dir: None,
-            result_artifact_threshold: default_result_artifact_threshold(),
-            result_summary_length: default_result_summary_length(),
-            session_history_turns: default_session_history_turns(),
-            persistence_drain_timeout_ms: default_persistence_drain_timeout_ms(),
-            tool_output_artifact_threshold: default_tool_output_artifact_threshold(),
-            tool_output_duration_threshold_ms: default_tool_output_duration_threshold_ms(),
-            show_tool_reasoning_in_continuation: false,
-            max_session_runs: default_max_session_runs(),
-        }
-    }
-}
-
-/// Configuration for orchestration mode.
-///
-/// Uses custom deserialization for backward compatibility with flat field format.
-#[derive(Debug, Clone, Serialize)]
-pub struct OrchestrationConfig {
-    pub enabled: bool,
-    pub max_planning_cycles: usize,
-    pub max_plan_parse_retries: usize,
-    pub worker_system_prompt: Option<String>,
-    pub workers: HashMap<String, WorkerConfig>,
-    pub coordinator_vector_stores: Vec<String>,
-    pub allow_direct_answers: bool,
-    pub allow_clarification: bool,
-    pub tools_in_planning: ToolVisibility,
-    pub max_tools_per_worker: usize,
-    pub duplicate_call_nudge_threshold: usize,
-    pub duplicate_call_block_threshold: usize,
-    pub timeouts: TimeoutsConfig,
-    pub artifacts: ArtifactsConfig,
-}
-
-impl Default for OrchestrationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_planning_cycles: default_max_planning_cycles(),
-            max_plan_parse_retries: default_max_plan_parse_retries(),
-            worker_system_prompt: None,
-            workers: HashMap::new(),
-            coordinator_vector_stores: Vec::new(),
-            allow_direct_answers: true,
-            allow_clarification: true,
-            tools_in_planning: ToolVisibility::default(),
-            max_tools_per_worker: default_max_tools_per_worker(),
-            duplicate_call_nudge_threshold: default_duplicate_call_nudge_threshold(),
-            duplicate_call_block_threshold: default_duplicate_call_block_threshold(),
-            timeouts: TimeoutsConfig::default(),
-            artifacts: ArtifactsConfig::default(),
-        }
-    }
-}
-
-/// Intermediate struct for backward-compatible deserialization.
-#[derive(Deserialize)]
-struct RawOrchestrationConfig {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default = "default_max_planning_cycles")]
-    max_planning_cycles: usize,
-    #[serde(default = "default_max_plan_parse_retries")]
-    max_plan_parse_retries: usize,
-    #[serde(default)]
-    worker_system_prompt: Option<String>,
-    #[serde(default, rename = "worker")]
-    workers: HashMap<String, WorkerConfig>,
-    #[serde(default)]
-    coordinator_vector_stores: Vec<String>,
-    #[serde(default = "default_true")]
-    allow_direct_answers: bool,
-    #[serde(default = "default_true")]
-    allow_clarification: bool,
-    #[serde(default)]
-    tools_in_planning: ToolVisibility,
-    #[serde(default = "default_max_tools_per_worker")]
-    max_tools_per_worker: usize,
-    #[serde(default = "default_duplicate_call_nudge_threshold")]
-    duplicate_call_nudge_threshold: usize,
-    #[serde(default = "default_duplicate_call_block_threshold")]
-    duplicate_call_block_threshold: usize,
-    // Sub-tables
-    #[serde(default)]
-    timeouts: Option<TimeoutsConfig>,
-    #[serde(default)]
-    artifacts: Option<ArtifactsConfig>,
-    // Flat artifact fields (backward compat)
-    #[serde(default, alias = "memory_path")]
-    memory_dir: Option<String>,
-    #[serde(default)]
-    result_artifact_threshold: Option<usize>,
-    #[serde(default)]
-    result_summary_length: Option<usize>,
-    #[serde(default)]
-    session_history_turns: Option<usize>,
-    #[serde(default)]
-    persistence_drain_timeout_ms: Option<u64>,
-    #[serde(default)]
-    tool_output_artifact_threshold: Option<usize>,
-    #[serde(default)]
-    tool_output_duration_threshold_ms: Option<u64>,
-}
-
-impl<'de> Deserialize<'de> for OrchestrationConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawOrchestrationConfig::deserialize(deserializer)?;
-
-        let timeouts = raw.timeouts.unwrap_or_default();
-
-        let mut artifacts = raw.artifacts.unwrap_or_default();
-        if let Some(v) = raw.memory_dir {
-            artifacts.memory_dir = Some(v);
-        }
-        if let Some(v) = raw.result_artifact_threshold {
-            artifacts.result_artifact_threshold = v;
-        }
-        if let Some(v) = raw.result_summary_length {
-            artifacts.result_summary_length = v;
-        }
-        if let Some(v) = raw.session_history_turns {
-            artifacts.session_history_turns = v;
-        }
-        if let Some(v) = raw.persistence_drain_timeout_ms {
-            artifacts.persistence_drain_timeout_ms = v;
-        }
-        if let Some(v) = raw.tool_output_artifact_threshold {
-            artifacts.tool_output_artifact_threshold = v;
-        }
-        if let Some(v) = raw.tool_output_duration_threshold_ms {
-            artifacts.tool_output_duration_threshold_ms = v;
-        }
-
-        Ok(OrchestrationConfig {
-            enabled: raw.enabled,
-            max_planning_cycles: raw.max_planning_cycles,
-            max_plan_parse_retries: raw.max_plan_parse_retries,
-            worker_system_prompt: raw.worker_system_prompt,
-            workers: raw.workers,
-            coordinator_vector_stores: raw.coordinator_vector_stores,
-            allow_direct_answers: raw.allow_direct_answers,
-            allow_clarification: raw.allow_clarification,
-            tools_in_planning: raw.tools_in_planning,
-            max_tools_per_worker: raw.max_tools_per_worker,
-            duplicate_call_nudge_threshold: raw.duplicate_call_nudge_threshold,
-            duplicate_call_block_threshold: raw.duplicate_call_block_threshold,
-            timeouts,
-            artifacts,
-        })
-    }
-}
-
-/// Tool visibility in planning prompts: none, summary (names only), or full (with descriptions).
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+/// Reasoning effort level for GPT-5 models
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ToolVisibility {
-    None,
-    #[default]
-    Summary,
-    Full,
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
 }
 
-fn default_true() -> bool {
-    true
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        };
+        write!(f, "{s}")
+    }
 }
 
-fn default_max_planning_cycles() -> usize {
-    3
+/// LLM provider configuration with strong typing per provider
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
+pub enum LlmConfig {
+    OpenAI {
+        api_key: String,
+        model: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        /// Context window size in tokens.
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        #[serde(default)]
+        reasoning_effort: Option<ReasoningEffort>,
+        /// Controls the randomness and creativity of the llm
+        #[serde(default)]
+        temperature: Option<f64>,
+        /// Additional provider-specific parameters merged into the API request.
+        /// Provider-agnostic: works for Anthropic thinking, Gemini thinking budget, etc.
+        /// Example: `{ thinking = { type = "adaptive", budget_tokens = 8000 } }`
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
+    Anthropic {
+        api_key: String,
+        model: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        /// Context window size in tokens.
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        /// Controls the randomness and creativity of the llm
+        #[serde(default)]
+        temperature: Option<f64>,
+        /// Additional provider-specific parameters merged into the API request.
+        /// Provider-agnostic: works for Anthropic thinking, Gemini thinking budget, etc.
+        /// Example: `{ thinking = { type = "adaptive", budget_tokens = 8000 } }`
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
+    Bedrock {
+        model: String,
+        region: String,
+        /// AWS profile name (optional, uses default credentials if not specified)
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        /// Context window size in tokens.
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        #[serde(default)]
+        temperature: Option<f64>,
+        /// Additional provider-specific parameters merged into the API request.
+        /// Provider-agnostic: works for Anthropic thinking, Gemini thinking budget, etc.
+        /// Example: `{ thinking = { type = "adaptive", budget_tokens = 8000 } }`
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
+    Gemini {
+        api_key: String,
+        model: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        /// Context window size in tokens.
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        /// Controls the randomness and creativity of the llm
+        #[serde(default)]
+        temperature: Option<f64>,
+        /// Additional provider-specific parameters merged into the API request.
+        /// Provider-agnostic: works for Anthropic thinking, Gemini thinking budget, etc.
+        /// Example: `{ thinking = { type = "adaptive", budget_tokens = 8000 } }`
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
+    Ollama {
+        model: String,
+        #[serde(default = "default_ollama_base_url")]
+        base_url: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        /// Context window size in tokens.
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        /// Controls the randomness and creativity of the llm
+        #[serde(default)]
+        temperature: Option<f64>,
+        /// Parse tool calls from text output (Ollama-specific workaround).
+        ///
+        /// Some Ollama models (especially qwen3-coder) output tool calls as text
+        /// (JSON, XML, etc.) instead of using native tool_call structures. When
+        /// enabled, the agent intercepts streamed text, detects tool call patterns,
+        /// and executes them via MCP.
+        ///
+        /// Requires MCP servers to be configured - logs a warning otherwise.
+        ///
+        /// Flow: Config → Agent::maybe_wrap_with_fallback → FallbackToolExecutor
+        /// See: `fallback_tool_parser` module for supported formats.
+        #[serde(default)]
+        fallback_tool_parsing: bool,
+        /// Additional Ollama-specific parameters passed directly to the API.
+        /// Examples: seed, top_k, top_p, mirostat, etc.
+        /// See: https://github.com/ollama/ollama/blob/main/docs/modelfile.mdx#valid-parameters-and-values
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
+    OpenRouter {
+        api_key: String,
+        model: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        #[serde(default)]
+        temperature: Option<f64>,
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
 }
 
-fn default_max_tools_per_worker() -> usize {
-    10
+fn default_ollama_base_url() -> Option<String> {
+    Some("http://localhost:11434".to_string())
 }
 
-fn default_per_call_timeout_secs() -> u64 {
-    0
+impl Default for LlmConfig {
+    fn default() -> Self {
+        LlmConfig::OpenAI {
+            api_key: String::new(),
+            model: "gpt-4o".to_string(),
+            base_url: None,
+            reasoning_effort: None,
+            max_tokens: None,
+            context_window: None,
+            temperature: None,
+            additional_params: None,
+        }
+    }
 }
 
-fn default_max_plan_parse_retries() -> usize {
-    3
-}
+impl LlmConfig {
+    /// Check if Ollama text-to-tool fallback is enabled.
+    ///
+    /// Returns true only for `LlmConfig::Ollama` with `fallback_tool_parsing = true`.
+    /// Other providers always return false (they use native tool calling).
+    pub fn is_fallback_tool_parsing_enabled(&self) -> bool {
+        matches!(
+            self,
+            LlmConfig::Ollama {
+                fallback_tool_parsing: true,
+                ..
+            }
+        )
+    }
 
-fn default_duplicate_call_nudge_threshold() -> usize {
-    3
-}
+    /// Get max_tokens regardless of provider.
+    pub fn max_tokens(&self) -> Option<u64> {
+        match self {
+            LlmConfig::OpenAI { max_tokens, .. }
+            | LlmConfig::Anthropic { max_tokens, .. }
+            | LlmConfig::Bedrock { max_tokens, .. }
+            | LlmConfig::Gemini { max_tokens, .. }
+            | LlmConfig::Ollama { max_tokens, .. }
+            | LlmConfig::OpenRouter { max_tokens, .. } => *max_tokens,
+        }
+    }
 
-fn default_duplicate_call_block_threshold() -> usize {
-    5
-}
+    /// Get context_window regardless of provider.
+    pub fn context_window(&self) -> Option<u64> {
+        match self {
+            LlmConfig::OpenAI { context_window, .. }
+            | LlmConfig::Anthropic { context_window, .. }
+            | LlmConfig::Bedrock { context_window, .. }
+            | LlmConfig::Gemini { context_window, .. }
+            | LlmConfig::Ollama { context_window, .. }
+            | LlmConfig::OpenRouter { context_window, .. } => *context_window,
+        }
+    }
 
-fn default_result_artifact_threshold() -> usize {
-    4000
-}
+    /// Get additional_params regardless of provider.
+    pub fn additional_params(&self) -> Option<serde_json::Value> {
+        match self {
+            LlmConfig::OpenAI {
+                additional_params, ..
+            }
+            | LlmConfig::Anthropic {
+                additional_params, ..
+            }
+            | LlmConfig::Bedrock {
+                additional_params, ..
+            }
+            | LlmConfig::Gemini {
+                additional_params, ..
+            }
+            | LlmConfig::Ollama {
+                additional_params, ..
+            }
+            | LlmConfig::OpenRouter {
+                additional_params, ..
+            } => additional_params.clone(),
+        }
+    }
 
-fn default_result_summary_length() -> usize {
-    2000
+    /// Get the model name regardless of provider.
+    pub fn model_name(&self) -> &str {
+        match self {
+            LlmConfig::OpenAI { model, .. }
+            | LlmConfig::Anthropic { model, .. }
+            | LlmConfig::Bedrock { model, .. }
+            | LlmConfig::Gemini { model, .. }
+            | LlmConfig::Ollama { model, .. }
+            | LlmConfig::OpenRouter { model, .. } => model,
+        }
+    }
+
+    /// Get provider name and model identifier as a tuple.
+    pub fn model_info(&self) -> (&str, &str) {
+        match self {
+            LlmConfig::OpenAI { model, .. } => ("openai", model),
+            LlmConfig::Anthropic { model, .. } => ("anthropic", model),
+            LlmConfig::Bedrock { model, .. } => ("bedrock", model),
+            LlmConfig::Gemini { model, .. } => ("gemini", model),
+            LlmConfig::Ollama { model, .. } => ("ollama", model),
+            LlmConfig::OpenRouter { model, .. } => ("openrouter", model),
+        }
+    }
+
+    /// Accessor for temperature regardless of provider.
+    pub fn temperature(&self) -> Option<f64> {
+        match self {
+            LlmConfig::OpenAI { temperature, .. }
+            | LlmConfig::Anthropic { temperature, .. }
+            | LlmConfig::Bedrock { temperature, .. }
+            | LlmConfig::Gemini { temperature, .. }
+            | LlmConfig::Ollama { temperature, .. }
+            | LlmConfig::OpenRouter { temperature, .. } => *temperature,
+        }
+    }
 }
 
 impl Config {
+    /// Parse configuration from a TOML string
+    pub fn parse_toml(contents: &str) -> Result<Self, crate::ConfigError> {
+        let config: Config = toml::from_str(contents)?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Check if fallback tool parsing is enabled for the LLM.
     ///
     /// This is only supported for Ollama models.
     pub fn is_fallback_tool_parsing_enabled(&self) -> bool {
         self.agent.llm.is_fallback_tool_parsing_enabled()
     }
+
+    /// Get provider name and model for response formatting.
+    pub fn get_provider_info(&self) -> (&str, &str) {
+        self.agent.llm.model_info()
+    }
+
+    /// Check if orchestration mode is enabled.
+    pub fn orchestration_enabled(&self) -> bool {
+        self.orchestration.as_ref().is_some_and(|o| o.enabled)
+    }
+
+    /// Validate the configuration
+    pub fn validate(&self) -> Result<(), crate::ConfigError> {
+        validate_llm_api_key(&self.agent.llm, "agent.llm")?;
+
+        if let Some(orch) = &self.orchestration {
+            for (name, worker) in &orch.workers {
+                if let Some(worker_llm) = &worker.llm {
+                    validate_llm_api_key(worker_llm, &format!("orchestration.worker.{name}.llm"))?;
+                }
+                if let Some(skills) = &worker.skills {
+                    for source in &skills.local {
+                        if source.source.as_os_str().is_empty() {
+                            return Err(crate::ConfigError::Validation(format!(
+                                "Skill source path cannot be empty for worker '{name}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Validate each vector store
+        for store in &self.vector_stores {
+            match &store.store {
+                VectorStoreType::InMemory { embedding_model }
+                | VectorStoreType::Qdrant {
+                    embedding_model, ..
+                } => match embedding_model {
+                    EmbeddingConfig::OpenAI { api_key, .. } => {
+                        if api_key.is_empty() {
+                            return Err(crate::ConfigError::Validation(format!(
+                                "Embedding model API key is required for vector store '{}'",
+                                store.name
+                            )));
+                        }
+                    }
+                    EmbeddingConfig::Bedrock { region, .. } => {
+                        if region.is_empty() {
+                            return Err(crate::ConfigError::Validation(format!(
+                                "Embedding model region is required for Bedrock provider in vector store '{}'",
+                                store.name
+                            )));
+                        }
+                    }
+                },
+                VectorStoreType::BedrockKb { .. } => {
+                    // All required fields are enforced by the enum structure
+                }
+            }
+        }
+
+        // Scratchpad validation
+        self.validate_scratchpad()?;
+
+        if let (Some(hitl), Some(orch)) = (
+            &self.hitl,
+            self.orchestration.as_ref().filter(|o| o.enabled),
+        ) && let Some(msg) =
+            hitl_timeout_conflict_warning(hitl, orch.timeouts.per_call_timeout_secs)
+        {
+            tracing::warn!("{msg}");
+        }
+
+        if let Some(orch) = &self.orchestration {
+            orch.validate_worker_names()?;
+        }
+
+        Ok(())
+    }
+
+    /// When scratchpad is enabled on the agent or any worker, require a
+    /// `memory_dir` (top-level, with legacy fallback to
+    /// `[orchestration.artifacts].memory_dir`) and a `context_window` on each
+    /// scratchpad-enabled agent's effective LLM.
+    fn validate_scratchpad(&self) -> Result<(), crate::ConfigError> {
+        let agent_sp_enabled = self.agent.scratchpad.as_ref().is_some_and(|sp| sp.enabled);
+        let orch = self.orchestration.as_ref().filter(|o| o.enabled);
+
+        let worker_sp_enabled = |w: &crate::orchestration::WorkerConfig| {
+            w.scratchpad
+                .as_ref()
+                .map(|sp| sp.enabled)
+                .unwrap_or(agent_sp_enabled)
+        };
+        let any_worker_enabled = orch
+            .map(|o| o.workers.values().any(worker_sp_enabled))
+            .unwrap_or(false);
+
+        if !agent_sp_enabled && !any_worker_enabled {
+            return Ok(());
+        }
+
+        let effective_memory_dir = self.memory_dir.as_deref().or_else(|| {
+            self.orchestration
+                .as_ref()
+                .and_then(|o| o.artifacts.memory_dir.as_deref())
+        });
+        if effective_memory_dir.is_none() {
+            return Err(crate::ConfigError::Validation(
+                "Scratchpad enabled but top-level `memory_dir` is not set".to_string(),
+            ));
+        }
+
+        if agent_sp_enabled && self.agent.llm.context_window().is_none() {
+            return Err(crate::ConfigError::Validation(
+                "Scratchpad enabled but [agent.llm].context_window is not set".to_string(),
+            ));
+        }
+        if let Some(o) = orch {
+            for (name, worker) in &o.workers {
+                if worker_sp_enabled(worker) {
+                    let effective_llm = worker.llm.as_ref().unwrap_or(&self.agent.llm);
+                    if effective_llm.context_window().is_none() {
+                        return Err(crate::ConfigError::Validation(format!(
+                            "Scratchpad enabled for worker '{name}' but its effective LLM has no context_window"
+                        )));
+                    }
+                }
+            }
+        }
+
+        for source in &self.agent.skills.local {
+            if source.source.as_os_str().is_empty() {
+                return Err(crate::ConfigError::Validation(
+                    "Skill source path cannot be empty".to_string(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
 }
+
+/// Warn when a HITL route timeout >= orchestration per-call timeout.
+///
+/// A parked tool call that outlives its task budget gets killed by the
+/// per-call timeout instead of the approval's own timeout, with a misleading
+/// "LLM provider did not respond" error. Returns `None` when there is no
+/// conflict: no HITL config, per-call timeout disabled (0), or route timeout
+/// strictly less than per-call timeout.
+fn hitl_timeout_conflict_warning(hitl: &HitlConfig, per_call_timeout_secs: u64) -> Option<String> {
+    if per_call_timeout_secs == 0 {
+        return None;
+    }
+    let route_timeout = match &hitl.route {
+        DecisionRouteConfig::Webhook { timeout_secs, .. } => *timeout_secs,
+        DecisionRouteConfig::Conversational { timeout_secs, .. } => *timeout_secs,
+    };
+    if route_timeout >= per_call_timeout_secs {
+        Some(format!(
+            "hitl route timeout ({route_timeout}s) is greater than or equal to the orchestration per-call timeout ({per_call_timeout_secs}s); parked approvals may be killed by the per-call timeout before they fire, producing a misleading 'LLM provider did not respond' error"
+        ))
+    } else {
+        None
+    }
+}
+
+fn validate_llm_api_key(llm: &LlmConfig, location: &str) -> Result<(), crate::ConfigError> {
+    match llm {
+        LlmConfig::OpenAI { api_key, .. }
+        | LlmConfig::Anthropic { api_key, .. }
+        | LlmConfig::Gemini { api_key, .. }
+        | LlmConfig::OpenRouter { api_key, .. } => {
+            if api_key.is_empty() {
+                return Err(crate::ConfigError::Validation(format!(
+                    "LLM API key is required for [{location}]"
+                )));
+            }
+        }
+        LlmConfig::Bedrock { .. } | LlmConfig::Ollama { .. } => {}
+    }
+    Ok(())
+}
+
 /// MCP servers configuration
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct McpConfig {
@@ -379,6 +555,17 @@ pub enum McpServerConfig {
         #[serde(default)]
         scratchpad: HashMap<String, ScratchpadToolEntry>,
     },
+}
+
+impl McpServerConfig {
+    /// Get the per-tool scratchpad thresholds for this server.
+    pub fn scratchpad(&self) -> &HashMap<String, ScratchpadToolEntry> {
+        match self {
+            McpServerConfig::Stdio { scratchpad, .. } => scratchpad,
+            McpServerConfig::HttpStreamable { scratchpad, .. } => scratchpad,
+            McpServerConfig::Sse { scratchpad, .. } => scratchpad,
+        }
+    }
 }
 
 /// Vector store configuration (in-memory, Qdrant, and Bedrock KB)
@@ -478,7 +665,34 @@ pub struct ToolsConfig {
     pub custom_tools: Vec<String>,
 }
 
-/// Agent configuration
+/// The `[agent.skills]` TOML table: where to discover skills from.
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct SkillsConfig {
+    /// Local skill sources (directories containing skill subdirectories)
+    #[serde(default)]
+    pub local: Vec<LocalSkillSource>,
+}
+
+/// One `[[agent.skills.local]]` entry.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct LocalSkillSource {
+    /// Path to directory containing skill subdirectories (absolute or relative to the process CWD)
+    pub source: std::path::PathBuf,
+}
+
+/// Configuration for TodoWrite/ReadTodos tool injection.
+#[derive(Debug, Clone, Default)]
+pub struct TodoToolsConfig {
+    /// Optional directory for persisting plans.
+    /// If None, plans are stored in-memory only.
+    pub plan_dir: Option<String>,
+}
+
+/// Agent configuration (TOML `[agent]` table shape).
+///
+/// This is the TOML-facing view of the agent config. The runtime
+/// `AgentRuntimeConfig` in the `aura` crate extracts a subset (`AgentSettings`)
+/// for agent construction.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -525,6 +739,15 @@ pub struct AgentConfig {
     /// provide `[orchestration.worker.<name>.scratchpad]`.
     #[serde(default)]
     pub scratchpad: Option<ScratchpadConfig>,
+    /// Indicates an agent should be hidden from a models list endpoint.
+    /// Useful when a model is not ready to be  or should only be invoked
+    /// by known callers (default: false)
+    #[serde(default, deserialize_with = "lenient_bool::deserialize_bool")]
+    pub hidden: bool,
+    /// Skill discovery sources. Workers inherit these unless they provide
+    /// `[orchestration.worker.<name>.skills]`.
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 fn default_turn_depth() -> Option<usize> {
@@ -553,149 +776,358 @@ impl Default for AgentConfig {
             client_tool_filter: None,
             llm: LlmConfig::default(),
             scratchpad: None,
+            hidden: bool::default(),
+            skills: SkillsConfig::default(),
         }
     }
 }
 
-impl Config {
-    /// Parse configuration from a TOML string
-    pub fn parse_toml(contents: &str) -> Result<Self, crate::ConfigError> {
-        let config: Config = toml::from_str(contents)?;
-        config.validate()?;
-        Ok(config)
-    }
+/// Skill configuration for on-demand loading via the load_skill tool.
+///
+/// Skills follow the Agent Skills specification (<https://agentskills.io/specification>).
+/// Each skill is a directory containing a `SKILL.md` file with YAML frontmatter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillConfig {
+    /// Unique name for this skill (must match directory name).
+    pub name: crate::skills::SkillName,
+    /// Human-readable description from SKILL.md frontmatter
+    pub description: String,
+    /// Absolute path to the skill directory
+    pub path: std::path::PathBuf,
+}
 
-    /// Get provider name and model for response formatting.
-    pub fn get_provider_info(&self) -> (&str, &str) {
-        match &self.agent.llm {
-            LlmConfig::OpenAI { model, .. } => ("openai", model),
-            LlmConfig::Anthropic { model, .. } => ("anthropic", model),
-            LlmConfig::Bedrock { model, .. } => ("bedrock", model),
-            LlmConfig::Gemini { model, .. } => ("gemini", model),
-            LlmConfig::Ollama { model, .. } => ("ollama", model),
+/// Agent behavior settings (runtime-facing subset of [`AgentConfig`]).
+///
+/// This is the struct embedded in `aura::AgentRuntimeConfig`. It is produced by
+/// flattening `AgentConfig` inside the Rig builder, dropping TOML-only fields
+/// (`alias`, `created_at`, `model_owner`, `llm`) that runtime agent construction
+/// receives through other channels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSettings {
+    pub name: String,
+    pub system_prompt: String,
+    pub context: Vec<String>,
+    #[serde(default, deserialize_with = "lenient_int::deserialize_option_usize")]
+    pub turn_depth: Option<usize>,
+    /// Glob patterns for filtering which MCP tools to include.
+    /// When set, only tools matching at least one pattern are added.
+    /// Supports glob syntax: `*` (any chars), `?` (single char).
+    /// Empty or None means all tools are included.
+    /// Can be set via `[agent].mcp_filter` in TOML for single-agent configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_filter: Option<Vec<String>>,
+    /// Agent-level scratchpad configuration (applies to single-agent and to
+    /// workers that don't provide an override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratchpad: Option<ScratchpadConfig>,
+    /// Whether this agent (single-agent or orchestration coordinator) may
+    /// invoke client-side tools advertised on the request.
+    #[serde(default)]
+    pub enable_client_tools: bool,
+    /// Glob patterns selecting which client-side tools this agent can call.
+    /// `None` or empty means all client tools are available when
+    /// `enable_client_tools = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_tool_filter: Option<Vec<String>>,
+    /// On-demand skill definitions loaded via the load_skill tool
+    #[serde(default)]
+    pub skills: Vec<SkillConfig>,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            name: "Assistant".to_string(),
+            system_prompt: "You are a helpful assistant.".to_string(),
+            context: Vec::new(),
+            turn_depth: Some(5),
+            mcp_filter: None,
+            scratchpad: None,
+            enable_client_tools: false,
+            client_tool_filter: None,
+            skills: Vec::new(),
         }
     }
+}
 
-    /// Check if orchestration mode is enabled.
-    pub fn orchestration_enabled(&self) -> bool {
-        self.orchestration.as_ref().is_some_and(|o| o.enabled)
-    }
+/// Simple glob pattern matching for tool name filtering.
+///
+/// Supports:
+/// - `*` matches any sequence of characters (including empty)
+/// - `?` matches exactly one character
+///
+/// Examples:
+/// - `mezmo_*` matches `mezmo_logs`, `mezmo_pipelines`
+/// - `*Query*` matches `ListQuery`, `QueryKnowledgeBases`
+/// - `tool_?` matches `tool_a`, `tool_b`
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
 
-    /// Validate the configuration
-    pub fn validate(&self) -> Result<(), crate::ConfigError> {
-        validate_llm_api_key(&self.agent.llm, "agent.llm")?;
-
-        if let Some(orch) = &self.orchestration {
-            for (name, worker) in &orch.workers {
-                if let Some(worker_llm) = &worker.llm {
-                    validate_llm_api_key(worker_llm, &format!("orchestration.worker.{name}.llm"))?;
+    fn match_recursive(pattern: &[char], text: &[char]) -> bool {
+        match (pattern.first(), text.first()) {
+            // Both exhausted - match!
+            (None, None) => true,
+            // Pattern exhausted but text remains - no match
+            (None, Some(_)) => false,
+            // Wildcard * - try matching zero or more characters
+            (Some('*'), _) => {
+                // Try matching zero characters (skip *)
+                if match_recursive(&pattern[1..], text) {
+                    return true;
                 }
-            }
-        }
-
-        // Validate each vector store
-        for store in &self.vector_stores {
-            match &store.store {
-                VectorStoreType::InMemory { embedding_model }
-                | VectorStoreType::Qdrant {
-                    embedding_model, ..
-                } => match embedding_model {
-                    EmbeddingConfig::OpenAI { api_key, .. } => {
-                        if api_key.is_empty() {
-                            return Err(crate::ConfigError::Validation(format!(
-                                "Embedding model API key is required for vector store '{}'",
-                                store.name
-                            )));
-                        }
-                    }
-                    EmbeddingConfig::Bedrock { region, .. } => {
-                        if region.is_empty() {
-                            return Err(crate::ConfigError::Validation(format!(
-                                "Embedding model region is required for Bedrock provider in vector store '{}'",
-                                store.name
-                            )));
-                        }
-                    }
-                },
-                VectorStoreType::BedrockKb { .. } => {
-                    // All required fields are enforced by the enum structure
+                // Try matching one character and continue with *
+                if !text.is_empty() && match_recursive(pattern, &text[1..]) {
+                    return true;
                 }
+                false
             }
+            // Text exhausted but pattern has non-* remaining - check for trailing *s
+            (Some(p), None) => *p == '*' && match_recursive(&pattern[1..], text),
+            // Single character wildcard ?
+            (Some('?'), Some(_)) => match_recursive(&pattern[1..], &text[1..]),
+            // Literal character match
+            (Some(p), Some(t)) => *p == *t && match_recursive(&pattern[1..], &text[1..]),
         }
-
-        // Scratchpad validation
-        self.validate_scratchpad()?;
-
-        Ok(())
     }
 
-    /// When scratchpad is enabled on the agent or any worker, require a
-    /// `memory_dir` (top-level, with legacy fallback to
-    /// `[orchestration.artifacts].memory_dir`) and a `context_window` on each
-    /// scratchpad-enabled agent's effective LLM.
-    fn validate_scratchpad(&self) -> Result<(), crate::ConfigError> {
-        let agent_sp_enabled = self.agent.scratchpad.as_ref().is_some_and(|sp| sp.enabled);
-        let orch = self.orchestration.as_ref().filter(|o| o.enabled);
+    match_recursive(&pattern, &text)
+}
 
-        let worker_sp_enabled = |w: &WorkerConfig| {
-            w.scratchpad
-                .as_ref()
-                .map(|sp| sp.enabled)
-                .unwrap_or(agent_sp_enabled)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_glob_match_exact() {
+        assert!(glob_match("hello", "hello"));
+        assert!(!glob_match("hello", "world"));
+    }
+
+    #[test]
+    fn test_glob_match_star() {
+        assert!(glob_match("mezmo_*", "mezmo_logs"));
+        assert!(glob_match("mezmo_*", "mezmo_pipelines"));
+        assert!(glob_match("mezmo_*", "mezmo_")); // empty suffix
+        assert!(!glob_match("mezmo_*", "other_logs"));
+    }
+
+    #[test]
+    fn test_glob_match_star_middle() {
+        assert!(glob_match("*Query*", "QueryKnowledgeBases"));
+        assert!(glob_match("*Query*", "ListQuery"));
+        assert!(glob_match("*Query*", "Query"));
+        assert!(!glob_match("*Query*", "ListKnowledge"));
+    }
+
+    #[test]
+    fn test_glob_match_question() {
+        assert!(glob_match("tool_?", "tool_a"));
+        assert!(glob_match("tool_?", "tool_1"));
+        assert!(!glob_match("tool_?", "tool_ab")); // too long
+        assert!(!glob_match("tool_?", "tool_")); // too short
+    }
+
+    #[test]
+    fn test_glob_match_star_only() {
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("*", ""));
+    }
+
+    #[test]
+    fn test_hitl_timeout_conflict_disabled_per_call_timeout() {
+        let hitl = HitlConfig {
+            require_approval: vec![],
+            route: DecisionRouteConfig::Webhook {
+                url: WebhookUrl::new("http://localhost:9999").unwrap(),
+                timeout_secs: 300,
+            },
         };
-        let any_worker_enabled = orch
-            .map(|o| o.workers.values().any(worker_sp_enabled))
-            .unwrap_or(false);
+        assert!(hitl_timeout_conflict_warning(&hitl, 0).is_none());
+    }
 
-        if !agent_sp_enabled && !any_worker_enabled {
-            return Ok(());
-        }
+    #[test]
+    fn test_hitl_timeout_conflict_route_timeout_less_than_per_call() {
+        let hitl = HitlConfig {
+            require_approval: vec![],
+            route: DecisionRouteConfig::Webhook {
+                url: WebhookUrl::new("http://localhost:9999").unwrap(),
+                timeout_secs: 30,
+            },
+        };
+        assert!(hitl_timeout_conflict_warning(&hitl, 60).is_none());
+    }
 
-        let effective_memory_dir = self.memory_dir.as_deref().or_else(|| {
-            self.orchestration
-                .as_ref()
-                .and_then(|o| o.artifacts.memory_dir.as_deref())
-        });
-        if effective_memory_dir.is_none() {
-            return Err(crate::ConfigError::Validation(
-                "Scratchpad enabled but top-level `memory_dir` is not set".to_string(),
-            ));
-        }
+    #[test]
+    fn test_hitl_timeout_conflict_route_timeout_equals_per_call() {
+        let hitl = HitlConfig {
+            require_approval: vec![],
+            route: DecisionRouteConfig::Webhook {
+                url: WebhookUrl::new("http://localhost:9999").unwrap(),
+                timeout_secs: 60,
+            },
+        };
+        let msg = hitl_timeout_conflict_warning(&hitl, 60).unwrap();
+        assert!(msg.contains("60s"));
+        assert!(msg.contains("LLM provider did not respond"));
+    }
 
-        if agent_sp_enabled && self.agent.llm.context_window().is_none() {
-            return Err(crate::ConfigError::Validation(
-                "Scratchpad enabled but [agent.llm].context_window is not set".to_string(),
-            ));
-        }
-        if let Some(o) = orch {
-            for (name, worker) in &o.workers {
-                if worker_sp_enabled(worker) {
-                    let effective_llm = worker.llm.as_ref().unwrap_or(&self.agent.llm);
-                    if effective_llm.context_window().is_none() {
-                        return Err(crate::ConfigError::Validation(format!(
-                            "Scratchpad enabled for worker '{name}' but its effective LLM has no context_window"
-                        )));
-                    }
-                }
-            }
-        }
+    #[test]
+    fn test_hitl_timeout_conflict_route_timeout_greater_than_per_call() {
+        let hitl = HitlConfig {
+            require_approval: vec![],
+            route: DecisionRouteConfig::Webhook {
+                url: WebhookUrl::new("http://localhost:9999").unwrap(),
+                timeout_secs: 120,
+            },
+        };
+        let msg = hitl_timeout_conflict_warning(&hitl, 60).unwrap();
+        assert!(msg.contains("120s"));
+        assert!(msg.contains("60s"));
+        assert!(msg.contains("LLM provider did not respond"));
+    }
 
-        Ok(())
+    #[test]
+    fn test_hitl_timeout_conflict_conversational_variant() {
+        let hitl = HitlConfig {
+            require_approval: vec![],
+            route: DecisionRouteConfig::Conversational { timeout_secs: 120 },
+        };
+        let msg = hitl_timeout_conflict_warning(&hitl, 60).unwrap();
+        assert!(msg.contains("120s"));
     }
 }
 
-fn validate_llm_api_key(llm: &LlmConfig, location: &str) -> Result<(), crate::ConfigError> {
-    match llm {
-        LlmConfig::OpenAI { api_key, .. }
-        | LlmConfig::Anthropic { api_key, .. }
-        | LlmConfig::Gemini { api_key, .. } => {
-            if api_key.is_empty() {
-                return Err(crate::ConfigError::Validation(format!(
-                    "LLM API key is required for [{location}]"
-                )));
-            }
+// ---------------------------------------------------------------------------
+// HITL approval configuration
+// ---------------------------------------------------------------------------
+//
+// Parse-time `[hitl]` config types. They live in aura-config (the lower layer
+// after the PR #201 dependency inversion); the runtime domain lives in
+// `aura::hitl`. These are declarative DTOs — fully implemented, no holes.
+
+/// `[hitl]` config table. `Option<HitlConfig>` on [`Config`] is the enable bit;
+/// there is no `enabled` bool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HitlConfig {
+    /// Glob patterns whose match gates a tool call. Compiled at TOML load.
+    #[serde(default)]
+    pub require_approval: Vec<GlobPattern>,
+    /// The decision route; required when `[hitl]` is present.
+    pub route: DecisionRouteConfig,
+}
+
+/// `[hitl.route]` table. The `Webhook` variant cannot parse without a valid
+/// URL, so the "url required, never empty" invariant holds structurally.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DecisionRouteConfig {
+    /// Attended: the approver is already at the client (default timeout 60s).
+    Conversational {
+        #[serde(default = "default_conversational_timeout_secs")]
+        timeout_secs: u64,
+    },
+    /// Unattended: the webhook may page a human or route through chat ops
+    /// (default timeout 300s).
+    Webhook {
+        url: WebhookUrl,
+        #[serde(default = "default_webhook_timeout_secs")]
+        timeout_secs: u64,
+    },
+}
+
+fn default_conversational_timeout_secs() -> u64 {
+    60
+}
+
+fn default_webhook_timeout_secs() -> u64 {
+    300
+}
+
+/// A validated webhook URL.
+///
+/// NOTE (skeleton): validation is a minimal scheme check; aura-config has no
+/// URL-parsing crate today, so a full parse is a hole-fill decision.
+#[derive(Debug, Clone)]
+pub struct WebhookUrl(String);
+
+impl WebhookUrl {
+    /// Validate and wrap a webhook URL. Rejects anything without an http(s) scheme.
+    pub fn new(raw: impl Into<String>) -> Result<Self, WebhookUrlError> {
+        let raw = raw.into();
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            Ok(Self(raw))
+        } else {
+            Err(WebhookUrlError::MissingHttpScheme)
         }
-        LlmConfig::Bedrock { .. } | LlmConfig::Ollama { .. } => {}
     }
-    Ok(())
+
+    /// The URL as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why a [`WebhookUrl`] could not be constructed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WebhookUrlError {
+    #[error("webhook url must start with http:// or https://")]
+    MissingHttpScheme,
+}
+
+impl Serialize for WebhookUrl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for WebhookUrl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A tool-name glob pattern, compiled to a matcher at TOML load. Keeps its
+/// source text alongside the compiled matcher; the wire `matched_pattern` is the
+/// source string.
+#[derive(Debug, Clone)]
+pub struct GlobPattern {
+    source: String,
+    matcher: globset::GlobMatcher,
+}
+
+impl GlobPattern {
+    /// Compile a glob pattern from its source text.
+    pub fn new(source: impl Into<String>) -> Result<Self, globset::Error> {
+        let source = source.into();
+        let matcher = globset::Glob::new(&source)?.compile_matcher();
+        Ok(Self { source, matcher })
+    }
+
+    /// The original pattern text (the wire `matched_pattern`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether `tool_name` matches this pattern.
+    #[must_use]
+    pub fn matches(&self, tool_name: &str) -> bool {
+        self.matcher.is_match(tool_name)
+    }
+}
+
+impl Serialize for GlobPattern {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.source)
+    }
+}
+
+impl<'de> Deserialize<'de> for GlobPattern {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let source = String::deserialize(deserializer)?;
+        Self::new(source).map_err(serde::de::Error::custom)
+    }
 }

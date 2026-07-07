@@ -7,6 +7,11 @@
 # This config connects to the math-mcp service defined in docker-compose.yml.
 # For all available options, see: examples/reference.toml
 
+# Root the orchestration run artifacts on disk. `memory_dir` is a top-level
+# key; the older `[orchestration.artifacts].memory_dir` form still works as a
+# fallback.
+memory_dir = "/tmp/aura-orchestration"
+
 # ── Agent (Coordinator) ─────────────────────────────────────────────
 # In orchestration mode the [agent] system_prompt is given to the
 # coordinator. It provides routing guidance and domain context.
@@ -27,6 +32,8 @@ IMPORTANT: Always delegate calculations to workers — do not compute results yo
 turn_depth = 5
 
 # ── LLM Provider ────────────────────────────────────────────────────
+# LLM config lives under [agent.llm]. Workers inherit it unless they set
+# their own [orchestration.worker.<name>.llm].
 
 [agent.llm]
 provider = "openai"
@@ -62,9 +69,6 @@ tools_in_planning = "summary"
 
 [orchestration.timeouts]
 per_call_timeout_secs = 60
-
-[orchestration.artifacts]
-memory_dir = "/tmp/aura-orchestration"
 
 # Worker: arithmetic
 # Handles basic arithmetic operations using the math MCP tools.

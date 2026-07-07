@@ -45,13 +45,15 @@ TOOL_RESULT_MODE=aura AURA_CUSTOM_EVENTS=true cargo run --bin aura-web-server
 | `STREAMING_TIMEOUT_SECS` | `900` | Request timeout in seconds (0 = no timeout) |
 | `FIRST_CHUNK_TIMEOUT_SECS` | `30` | Max seconds to wait for first provider chunk before aborting |
 | `STREAMING_BUFFER_SIZE` | `400` | Chunks to buffer before backpressure |
-| `AURA_CUSTOM_EVENTS` | `false` | Enable custom `aura.*` events |
+| `AURA_CUSTOM_EVENTS` | `false` | Enable optional custom `aura.*` events. HITL approval lifecycle events are emitted regardless because clients may need to act on them. |
 | `AURA_EMIT_REASONING` | `false` | Enable `aura.reasoning` events |
 | `SHUTDOWN_TIMEOUT_SECS` | `30` | Grace period (seconds) for in-flight streams on shutdown |
 
 ## Custom AURA Events (Optional)
 
-For enhanced client UX, you can enable custom AURA events that provide real-time tool status and timing:
+Most custom AURA events are optional and require `AURA_CUSTOM_EVENTS=true`.
+HITL approval lifecycle events are the exception: the server emits them whenever
+an approval route needs clients to observe or act on approval state.
 
 ```bash
 AURA_CUSTOM_EVENTS=true cargo run --bin aura-web-server
@@ -67,10 +69,14 @@ AURA_CUSTOM_EVENTS=true cargo run --bin aura-web-server
 | `aura.reasoning` | LLM reasoning content (requires `AURA_EMIT_REASONING=true`) | ✅ Implemented |
 | `aura.progress` | MCP progress notifications during long-running tools | ✅ Implemented |
 | `aura.session_info` | Session metadata (model, context window) emitted at stream start | ✅ Implemented |
+| `aura.mcp_status` | Per-server MCP connection status emitted at stream start (connected/failed/not_attempted, with failure reason) | ✅ Implemented |
 | `aura.worker_phase` | Worker phase transitions in multi-agent mode (planning/executing/analyzing) | ✅ Implemented |
 | `aura.tool_usage` | Usage snapshot after tool execution (associates tool IDs with token counts) | ✅ Implemented |
 | `aura.usage` | Final token usage emitted at stream end (prompt/completion/total) | ✅ Implemented |
 | `aura.scratchpad_usage` | Per-agent scratchpad usage summary (single-agent or worker), emitted when an agent finishes with scratchpad activity | ✅ Implemented |
+| `aura.approval_requested` | HITL approval request raised for a gated tool or `request_approval` call | ✅ Implemented for webhook and conversational routes |
+| `aura.approval_pending` | HITL approval is waiting for an attended decision | ✅ Implemented for conversational route |
+| `aura.approval_completed` | HITL approval reached a terminal outcome | ✅ Implemented for webhook and conversational routes |
 | `aura.orchestrator.*` | Orchestration lifecycle events (see [Orchestration Events](#orchestration-events) below) | ✅ Implemented |
 
 ### Event Flow
@@ -215,6 +221,36 @@ data:
 
 Note: `aura.session_info` includes only `CorrelationContext` fields (`session_id`, `trace_id`) — no `agent_id`. `model_context_limit` comes from the `context_window` field in the `[agent.llm]` TOML config section (or `[orchestration.worker.<name>.llm]` for per-worker overrides). If `context_window` is not set, `model_context_limit` is omitted from the event.
 
+**MCP status** (emitted once when at least one MCP server is configured — at stream start in single-agent mode, or just after the shared manager connects in orchestration mode):
+```
+event: aura.mcp_status
+data:
+```
+```json
+{
+  "servers": [
+    {
+      "server_name": "mezmo",
+      "transport": "http_streamable",
+      "status": "connected",
+      "tools_count": 7
+    },
+    {
+      "server_name": "pagerduty",
+      "transport": "http_streamable",
+      "status": "failed",
+      "tools_count": 0,
+      "reason": "Connection failed: HTTP MCP server 'pagerduty' authentication failed (401 Unauthorized). Check that your headers, forwarded headers. and/or credentials are correct."
+    }
+  ],
+  "session_id": "sess_xyz"
+}
+```
+
+Note: `status` is one of `connected`, `failed`, or `not_attempted`. This lets a client distinguish a server that is configured but unavailable (`failed`, with a `reason`) from one that connected and legitimately exposes no tools (`connected`, `tools_count: 0`). `reason` is present only for failed servers. The event is omitted entirely when no servers are configured. `aura.mcp_status` includes only `CorrelationContext` fields (`session_id`, `trace_id`) — no `agent_id`.
+
+In orchestration mode all workers share a single `McpManager`, so one `aura.mcp_status` reports the whole run's server status. The wire shape is identical to single-agent mode; it just arrives slightly later (after the manager connects, before planning) rather than at stream start. Requires `AURA_CUSTOM_EVENTS=true` in both modes.
+
 **Worker phase** (phase transitions in multi-agent mode):
 ```
 event: aura.worker_phase
@@ -271,7 +307,89 @@ event: aura.scratchpad_usage
 data: {"agent_id":"main","tokens_intercepted":15840,"tokens_extracted":1200,"session_id":"sess_xyz"}
 ```
 
-Emitted once per agent that used scratchpad — fires for both single-agent and orchestration worker contexts (in the latter, `agent_id` is the worker name). `tokens_intercepted` is the total tool output diverted to disk; `tokens_extracted` is what the agent pulled back into context via the scratchpad exploration tools.
+Emitted once per agent that used scratchpad. It fires for both single-agent and orchestration worker contexts (in the latter, `agent_id` is the worker name). `tokens_intercepted` is the total tool output diverted to disk; `tokens_extracted` is what the agent pulled back into context via the scratchpad exploration tools.
+
+**Approval requested** (HITL approval request raised):
+```
+event: aura.approval_requested
+data:
+```
+```json
+{
+  "decision_id": "019edead-beef-7000-8000-000000000001",
+  "tool_name": "restart_deployment",
+  "origin": {
+    "kind": "config_gate",
+    "matched_pattern": "restart_*"
+  },
+  "scope": {
+    "kind": "worker",
+    "run_id": "019edead-beef-7000-8000-000000000002",
+    "task_id": 3,
+    "worker": "operations",
+    "session_id": "sess_xyz"
+  }
+}
+```
+
+**Approval pending** (conversational HITL is waiting for an attended decision):
+```
+event: aura.approval_pending
+data:
+```
+```json
+{
+  "decision_id": "019edead-beef-7000-8000-000000000001",
+  "tool_name": "restart_deployment",
+  "arguments": {"namespace": "prod", "deployment": "api"},
+  "origin": {
+    "kind": "config_gate",
+    "matched_pattern": "restart_*"
+  },
+  "scope": {
+    "kind": "worker",
+    "run_id": "019edead-beef-7000-8000-000000000002",
+    "task_id": 3,
+    "worker": "operations",
+    "session_id": "sess_xyz"
+  },
+  "expires_at": "2026-06-23T22:15:30Z"
+}
+```
+
+**Approval completed** (HITL approval reached a terminal outcome):
+```
+event: aura.approval_completed
+data:
+```
+```json
+{
+  "decision_id": "019edead-beef-7000-8000-000000000001",
+  "outcome": {
+    "kind": "denied",
+    "reason": "maintenance window not open"
+  },
+  "duration_ms": 1820,
+  "scope": {
+    "kind": "worker",
+    "run_id": "019edead-beef-7000-8000-000000000002",
+    "task_id": 3,
+    "worker": "operations",
+    "session_id": "sess_xyz"
+  }
+}
+```
+
+Approval events are emitted even when `AURA_CUSTOM_EVENTS=false` because they are
+protocol lifecycle events, not optional telemetry. The webhook route emits
+`aura.approval_requested` before dispatch and `aura.approval_completed` for all
+terminal webhook outcomes. The conversational route emits
+`aura.approval_requested`, then `aura.approval_pending` while the tool call is
+parked, then `aura.approval_completed` after the decision, timeout, or
+cancellation. `outcome.kind` is one of `approved`, `denied`, `timed_out`,
+`cancelled`, or `errored`; `errored` represents channel faults such as transport
+errors, non-2xx responses, or invalid JSON. `aura.approval_pending` is reserved
+for the conversational route and is not emitted by the webhook route.
 
 ### Client Handling
 
@@ -292,13 +410,15 @@ for (const line of chunk.split('\n')) {
 
 ### Correlation Fields
 
-All custom events include correlation fields for tracing:
+Most custom events include correlation fields for tracing:
 
 | Field | Description |
 |-------|-------------|
 | `session_id` | Chat session ID (from request metadata) |
 | `trace_id` | OTEL trace ID (when available) |
 | `agent_id` | Agent identifier (`main` for single-agent) |
+
+Approval lifecycle events carry `decision_id` and HITL `scope` instead of the shared `AgentContext` / `CorrelationContext` fields. Use `decision_id` to correlate `aura.approval_requested` with `aura.approval_completed`, and inspect `scope` for the requesting surface (`single`, `worker`, or future `coordinator`).
 
 #### Tool Event Correlation
 
@@ -332,11 +452,11 @@ When `orchestration.enabled = true` and `AURA_CUSTOM_EVENTS=true`, the server em
 | `aura.orchestrator.task_started` | Worker began executing a task |
 | `aura.orchestrator.task_completed` | Worker finished task (success/failure with duration) |
 | `aura.orchestrator.worker_reasoning` | Worker reasoning content with task/worker attribution |
-| `aura.orchestrator.iteration_complete` | Iteration finished with replan decision and reasoning |
+| `aura.orchestrator.iteration_complete` | Iteration finished with replan decision, reasoning, and phase timing (planning/execution/tool ms) |
 | `aura.orchestrator.replan_started` | Replan cycle triggered (coordinator-routed or task failures) |
 | `aura.orchestrator.synthesizing` | Coordinator merging worker results (includes iteration number) |
-| `aura.orchestrator.tool_call_started` | Tool execution began within a worker task |
-| `aura.orchestrator.tool_call_completed` | Tool execution finished within a worker task |
+| `aura.orchestrator.tool_call_started` | A tool call began (coordinator or worker); see the tool-coverage note below |
+| `aura.orchestrator.tool_call_completed` | The matching tool call finished (duration, success) |
 
 ### Orchestration Event Flow
 
@@ -353,7 +473,7 @@ flowchart TD
 
     B --> C["task_started<br/>Worker assigned (task_id, worker_id, orchestrator_id)"]
     C --> D["worker_reasoning<br/>Worker thinking (task_id, worker_id, content)"]
-    D --> E["tool_call_started<br/>Worker calls MCP tool (tool_call_id, tool_name, worker_id)"]
+    D --> E["tool_call_started<br/>Worker calls a tool: MCP, skill, or operation (tool_call_id, tool_name, worker_id)"]
     E --> F["tool_call_completed<br/>Tool result (duration_ms, success)"]
     F --> G["task_completed<br/>Worker finished (duration_ms, success, result)"]
     G --> H["synthesizing<br/>Coordinator merging results (iteration)"]
@@ -461,7 +581,7 @@ data:
 
 Note: requires both `AURA_CUSTOM_EVENTS=true` and `AURA_EMIT_REASONING=true`. Worker reasoning is also emitted as `aura.reasoning` with `agent_id` set to the worker name (e.g., `"arithmetic"`) and `parent_agent_id: "coordinator"` for backward-compatible aggregation.
 
-**Tool call started** (worker calls an MCP tool):
+**Tool call started** (coordinator or worker calls a tool):
 ```
 event: aura.orchestrator.tool_call_started
 data:
@@ -480,7 +600,7 @@ data:
 
 Note: `task_id` is omitted if it could not be determined. `arguments` is omitted when not available.
 
-**Tool call completed** (tool execution finished within a worker task):
+**Tool call completed** (the matching tool call finished):
 ```
 event: aura.orchestrator.tool_call_completed
 data:
@@ -498,6 +618,8 @@ data:
 ```
 
 Note: `task_id` is omitted if it could not be determined. `result` is truncated per `TOOL_RESULT_MAX_LENGTH` and omitted when empty.
+
+**Tool coverage:** these events fire for the coordinator (`worker_id: "main"`) as well as workers. They cover MCP tools, the skill tools (`load_skill`, `read_skill_file`), and orchestration operations (`read_artifact`, `submit_result`, `list_prior_runs`). Scratchpad exploration tools are suppressed by default and emit only when `AURA_EMIT_SCRATCHPAD_TOOL_EVENTS` is set.
 
 **Task completed** (worker finished with result):
 ```
@@ -527,12 +649,27 @@ data:
   "iteration": 1,
   "will_replan": false,
   "reasoning": "All tasks completed successfully",
+  "planning_ms": 1180,
+  "execution_ms": 4620,
+  "task_compute_ms": 4500,
+  "tool_ms": 820,
   "agent_id": "coordinator",
   "session_id": "sess_xyz"
 }
 ```
 
 The `reasoning` and `gaps` fields are included only when non-empty (i.e., when replanning is triggered).
+
+**Phase timing fields** (all milliseconds, present on every `iteration_complete`):
+
+| Field | Meaning |
+|-------|---------|
+| `planning_ms` | Prompt → plan created. Includes planning-correction retries. For replanned iterations this is the prior iteration's continuation-decision latency (that call produced this iteration's plan). |
+| `execution_ms` | Plan ready → continuation-prompt entrypoint — one iteration's execution span (worker waves + persistence drain + result consolidation), measured as wall-clock. |
+| `task_compute_ms` | Sum of per-task wall durations across the iteration (aggregate compute; exceeds `execution_ms` when tasks run in parallel). |
+| `tool_ms` | Sum of tool-call durations recorded for the iteration's tasks. |
+
+To separate time the LLM spent *deciding what to call* from time spent *executing tools*, compute `execution_ms - tool_ms` ≈ LLM-thinking time. This is exact for single-task routes; for parallel waves it is approximate, since `tool_ms` and `task_compute_ms` are summed compute rather than wall-clock — compare them against `execution_ms` to gauge overlap. The same four fields are written to the run manifest (`phase_timings`) and recorded as `orchestration.{planning,execution,task_compute,tool}_ms` attributes on the `orchestration.iteration` OTel span.
 
 **Replan started** (new planning cycle triggered):
 ```

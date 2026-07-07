@@ -6,7 +6,7 @@
 //! Stdout in one-shot mode contains **only the raw assistant response**.
 //! No bullet markers, no styled headers, no tool-execution summaries, no
 //! markdown rendering. The output is the verbatim text the model produced
-//! so callers can pipe it (`aura-cli --query ... | jq`, `... | tee`,
+//! so callers can pipe it (`aura --query ... | jq`, `... | tee`,
 //! `... > out.md`) without scrubbing decorations off.
 //!
 //! Everything else — tracing logs (when `--log-file` is set), permission
@@ -19,18 +19,61 @@
 //! scoped to the REPL there and intentionally absent here.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use tokio::runtime::Runtime;
 
-use crate::api::stream::StreamResult;
+use crate::api::mcp_status::{McpNotice, notices_from_event};
+use crate::api::stream::{StreamHandler, StreamResult};
 use crate::api::types::ToolCallInfo;
 use crate::backend::Backend;
 use crate::config::AppConfig;
 use crate::repl::history::ConversationHistory;
 use crate::tools;
 use crate::ui::prompt::set_selected_model;
+
+/// One-shot [`StreamHandler`] that ignores every event except
+/// `aura.mcp_status`, which it renders to **stderr** so degraded MCP servers
+/// are visible without polluting stdout (reserved for the assistant response
+/// per the output contract).
+///
+/// Approval events (`aura.approval_pending`) set the `approval_required` flag
+/// and cancel the stream — one-shot mode cannot handle interactive approvals
+/// (no terminal prompt loop). The post-stream check in [`run_oneshot`]
+/// reads this flag and exits non-zero.
+struct OneshotStreamHandler {
+    /// Set when `approval_pending` arrives. Read after the stream ends
+    /// to decide the exit code.
+    approval_required: Arc<AtomicBool>,
+    /// Set when the user cancels (Ctrl-C) or the stream errors.
+    cancel: Arc<AtomicBool>,
+}
+
+impl StreamHandler for OneshotStreamHandler {
+    fn on_orchestrator_event(&mut self, event_name: &str, value: &serde_json::Value) {
+        if event_name != "aura.mcp_status" {
+            return;
+        }
+        for notice in notices_from_event(value) {
+            let (prefix, message) = match &notice {
+                McpNotice::Error(message) => ("error:", message),
+                McpNotice::Warning(message) => ("warning:", message),
+            };
+            eprintln!("{prefix} {message}");
+        }
+    }
+
+    fn on_approval_pending(&mut self, pending: &aura_events::ApprovalPending) {
+        self.approval_required.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
+        eprintln!(
+            "error: approval required for `{}` but one-shot mode cannot handle \
+             interactive approvals. Use the REPL for approval-gated workflows.",
+            pending.tool_name
+        );
+    }
+}
 
 /// `rt` is the CLI's process-wide tokio runtime, owned by `main`. We
 /// don't build our own here — sharing the runtime with `main`'s OTel
@@ -78,25 +121,30 @@ pub fn run_oneshot(
         crate::api::session::SessionKind::Chat,
     );
 
-    // Tool execution loop. All on_* callbacks are deliberately no-ops:
-    // events like tool_requested / tool_complete / usage are REPL
-    // affordances; stdout in one-shot mode is reserved for the final
-    // assistant text.
+    // Shared flags: the stream cancel flag is also visible to the handler,
+    // so `on_approval_pending` can break the stream loop by setting it.
+    let approval_required = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Tool execution loop. One-shot ignores nearly every stream event —
+    // stdout is reserved for the final assistant text — but degraded MCP
+    // servers are surfaced on stderr via `OneshotStreamHandler`.
     let result: Result<()> = loop {
+        // Reset cancel for each iteration (a previous tool-call turn
+        // may have set it via approval_pending).
+        cancel.store(false, Ordering::Relaxed);
+
         let stream_result = rt.block_on(async {
             backend
                 .stream_chat(
                     conversation.messages(),
                     tool_defs_arg,
                     &chat_session_id,
-                    Arc::new(AtomicBool::new(false)),
-                    |_token| {},
-                    |_tool_id, _tool_name, _args| {},
-                    |_tool_id, _tool_name| {},
-                    |_tool_id, _tool_name, _duration, _result: Option<&str>| {},
-                    |_prompt_tokens, _completion_tokens| {},
-                    |_event_name, _event_data| {},
-                    |_event_name, _val| {},
+                    cancel.clone(),
+                    &mut OneshotStreamHandler {
+                        approval_required: approval_required.clone(),
+                        cancel: cancel.clone(),
+                    },
                 )
                 .await
         });
@@ -111,6 +159,9 @@ pub fn run_oneshot(
                 tool_calls,
                 server_results,
             }) => {
+                if approval_required.load(Ordering::Relaxed) {
+                    break Ok(());
+                }
                 let tool_call_infos: Vec<ToolCallInfo> = tool_calls
                     .iter()
                     .map(|tc| ToolCallInfo {
@@ -191,6 +242,13 @@ pub fn run_oneshot(
 
     match result {
         Ok(()) => {
+            if approval_required.load(Ordering::Relaxed) {
+                eprintln!(
+                    "error: one-shot mode received an approval request but cannot handle \
+                     interactive approvals. Use the REPL for approval-gated workflows."
+                );
+                std::process::exit(1);
+            }
             // Raw assistant text to stdout, exactly as the server emitted
             // it. A trailing newline is appended only when the response
             // doesn't already end with one — same convention as `curl`,

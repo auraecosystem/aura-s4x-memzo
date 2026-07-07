@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use super::config::OrchestrationConfig;
+use super::config::build_coordinator_preamble;
 use super::events::RoutingMode;
 use super::orchestrator::Orchestrator;
 use super::persistence::build_session_context;
@@ -158,6 +158,7 @@ fn sample_manifest(
         response_summary: None,
         task_summaries: tasks,
         artifact_paths: vec![],
+        phase_timings: None,
     }
 }
 
@@ -551,6 +552,7 @@ fn test_session_history_direct_response_run() {
         response_summary: Some("The answer is 4".into()),
         task_summaries: vec![],
         artifact_paths: vec![],
+        phase_timings: None,
     };
 
     let history = build_session_context(&[manifest]);
@@ -582,6 +584,7 @@ fn test_session_history_multi_run_chronological() {
             vec![],
         )],
         artifact_paths: vec![],
+        phase_timings: None,
     };
     let m2 = RunManifest {
         run_id: "run_002".into(),
@@ -595,6 +598,7 @@ fn test_session_history_multi_run_chronological() {
         response_summary: None,
         task_summaries: vec![],
         artifact_paths: vec![],
+        phase_timings: None,
     };
     let m3 = RunManifest {
         run_id: "run_003".into(),
@@ -608,6 +612,7 @@ fn test_session_history_multi_run_chronological() {
         response_summary: Some("The result is X".into()),
         task_summaries: vec![],
         artifact_paths: vec![],
+        phase_timings: None,
     };
 
     // build_session_context expects most-recent-first (as returned by load_session_manifests)
@@ -634,10 +639,8 @@ fn test_session_history_multi_run_chronological() {
 
 #[test]
 fn test_preamble_dynamic_tool_sections_with_persistence() {
-    let config = OrchestrationConfig::default();
-
     // With history tools (persistence + session_id configured)
-    let preamble_with = config.build_coordinator_preamble("You are an SRE assistant.", false, true);
+    let preamble_with = build_coordinator_preamble("You are an SRE assistant.", false, true);
     assert!(
         preamble_with.contains("read_artifact"),
         "read_artifact in preamble with history"
@@ -648,8 +651,7 @@ fn test_preamble_dynamic_tool_sections_with_persistence() {
     );
 
     // Without history tools
-    let preamble_without =
-        config.build_coordinator_preamble("You are an SRE assistant.", false, false);
+    let preamble_without = build_coordinator_preamble("You are an SRE assistant.", false, false);
     assert!(
         preamble_without.contains("read_artifact"),
         "read_artifact always present"
@@ -671,15 +673,10 @@ fn test_worker_task_context_with_dependency_results() {
         [Full result (3200 chars) saved to artifact: task-0-sre-iter-1-result.txt]";
 
     let rendered = render_worker_task_prompt(&WorkerTaskVars {
-        orchestration_goal: "Investigate error rates in payments service",
         context,
         your_task: "Analyze connection pool metrics for the services identified in Task 0",
     });
 
-    assert!(
-        rendered.contains("Investigate error rates"),
-        "goal in worker prompt"
-    );
     assert!(
         rendered.contains("Analyze connection pool"),
         "task description"
@@ -979,6 +976,7 @@ fn test_session_history_routed_single_worker() {
             vec![],
         )],
         artifact_paths: vec![],
+        phase_timings: None,
     };
 
     let history = build_session_context(&[manifest]);
@@ -1057,8 +1055,7 @@ fn test_planning_wrapper_multi_worker_guidelines() {
 
 #[test]
 fn test_preamble_recon_tools_enabled() {
-    let config = OrchestrationConfig::default();
-    let preamble = config.build_coordinator_preamble("Custom SRE instructions.", true, false);
+    let preamble = build_coordinator_preamble("Custom SRE instructions.", true, false);
 
     assert!(
         preamble.contains("list_tools"),
@@ -1080,8 +1077,7 @@ fn test_preamble_recon_tools_enabled() {
 
 #[test]
 fn test_preamble_recon_and_history_tools_combined() {
-    let config = OrchestrationConfig::default();
-    let preamble = config.build_coordinator_preamble("Domain prompt.", true, true);
+    let preamble = build_coordinator_preamble("Domain prompt.", true, true);
 
     assert!(preamble.contains("list_tools"), "recon tool");
     assert!(preamble.contains("inspect_tool_params"), "recon tool");
@@ -1095,8 +1091,7 @@ fn test_preamble_recon_and_history_tools_combined() {
 
 #[test]
 fn test_preamble_empty_system_prompt() {
-    let config = OrchestrationConfig::default();
-    let preamble = config.build_coordinator_preamble("", false, false);
+    let preamble = build_coordinator_preamble("", false, false);
 
     assert!(
         preamble.contains("read_artifact"),
@@ -1115,13 +1110,11 @@ fn test_preamble_empty_system_prompt() {
 #[test]
 fn test_worker_task_empty_context() {
     let rendered = render_worker_task_prompt(&WorkerTaskVars {
-        orchestration_goal: "Investigate error rates",
         context: "",
         your_task: "Search logs for error patterns",
     });
 
     assert!(rendered.contains("YOUR TASK: Search logs"), "task present");
-    assert!(rendered.contains("Investigate error rates"), "goal present");
     assert!(
         rendered.contains("submit_result"),
         "submit_result instruction"
