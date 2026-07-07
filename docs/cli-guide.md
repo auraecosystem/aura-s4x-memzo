@@ -64,22 +64,25 @@ aura-cli v<version> · <server>
 
 In HTTP mode, the CLI fetches the server version on a best-effort basis. It calls the server's `/health` endpoint with a short 1.5s timeout and reads the `aura_version` field. If the server is unreachable, slow, or too old to report `aura_version`, the banner falls back to just the base URL, so startup never stalls waiting on a server. The CLI computes the status line once at launch and reuses it when you run `/clear` or `/resume`.
 
-### Workers
+### Agent and Workers Overview
 
-When the active agent runs in orchestration mode, the banner also lists that agent's workers and their descriptions under a **Workers** heading. This lets you see the specialists a request can be routed to before you type anything. Both backends populate the list. Standalone mode reads the loaded TOML configs directly, and HTTP mode reads the `workers` field from the server's `/v1/models` response.
+The banner also shows an overview of the active agent, so you can see where a request routes before you type anything. It prints an **Agent** line with the selected agent's id and model. When that agent runs in orchestration mode, it also prints a **Workers** block that lists each worker and its description.
 
 ```
+Agent
+  • ui-orch — coordinator: gpt-4o
 Workers
-  • arithmetic — Aggregates results across the fan-out and produces a
-                 single reconciled summary for the coordinator
   • planner — Decomposes the task into a DAG (gpt-4o-mini)
+  • reviewer — Reviews answers before final response
 ```
 
-Workers are listed by name. A worker that overrides the coordinator's `[agent.llm]` model is annotated with the model it runs, shown in parentheses after its description, for example `(gpt-4o-mini)`. A worker that inherits `[agent.llm]` shows no annotation. Descriptions that are too wide for the terminal wrap onto continuation lines that hang-indent under the description text.
+The **Agent** line labels the model's role. It shows `coordinator` when the agent orchestrates workers, or `model` for a single-agent config with no workers.
 
-The banner shows the workers for the model you selected. When no model is selected, it falls back to the backend's default model. On a single-config server that routes any request to its one agent, the banner shows that agent's workers. A configuration with no workers, or an agent that isn't running orchestration, shows no Workers block.
+Workers are listed by name. When a worker overrides the coordinator's `[agent.llm]` model, the CLI annotates it with the model it runs, shown in parentheses after its description, for example `(gpt-4o-mini)`. A worker that inherits `[agent.llm]` has no annotation. Descriptions that are too wide for the terminal wrap onto continuation lines that hang-indent under the description text. An agent with no workers, or one that isn't running orchestration, shows no **Workers** block.
 
-In HTTP mode, the CLI fetches the worker list best-effort on a short timeout, so a slow or unreachable server never stalls REPL launch. When the fetch doesn't return in time, the banner simply omits the Workers block.
+Both backends populate the overview. Standalone mode reads the loaded TOML configs directly. HTTP mode fetches the overview from the server's `GET /aura/info` endpoint, then filters it to the selected agent. For the response shape, see the [Streaming API Guide](streaming-api-guide.md). The CLI makes this request on a best-effort basis with a short timeout, so a slow, unreachable, or older server without the endpoint never stalls REPL launch. In that case, the CLI simply omits the overview.
+
+The overview reflects the model you have selected. A single-config backend always shows its one agent. Otherwise, HTTP mode falls back to the server's default agent when no model is selected, and standalone mode shows no overview until you select one. When you switch models with `/model`, the CLI reprints the overview, so the **Agent** and **Workers** block always matches the active selection.
 
 ### Customizing the Banner
 
