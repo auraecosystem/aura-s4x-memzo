@@ -86,7 +86,9 @@ The overview reflects the model you have selected. A single-config backend alway
 
 ### Customizing the Banner
 
-The banner content comes from a `.welcome` file. The CLI loads `.welcome` from the current directory if present, otherwise from `~/.aura/.welcome`. On first run, it seeds `~/.aura/.welcome` and `~/.aura/.welcome.no-color-codes` from the built-in templates, so you can edit those files to customize the banner.
+The banner content comes from a `.welcome` file, resolved in three tiers. The CLI uses the first source that yields readable, non-empty content: a `.welcome` file in the current directory, then `~/.aura/.welcome`, and finally the built-in content compiled into the binary. On first run, it seeds `~/.aura/.welcome` and `~/.aura/.welcome.no-color-codes` from the built-in templates, so you can edit those files to customize the banner. A whitespace-only file at a higher tier counts as absent and falls through to the next source.
+
+Because the built-in content is the last resort, the banner always renders, even when neither `.welcome` file is readable. This matters in the Docker release image, where the runtime user has no writable home directory and seeding silently fails, and on any read-only filesystem. In these cases the CLI falls back to the embedded content instead of skipping the banner.
 
 Inside a `.welcome` file, the CLI interpolates `{{KEY}}` tokens:
 
