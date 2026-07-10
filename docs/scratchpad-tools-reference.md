@@ -10,7 +10,7 @@ In orchestration mode, the same pointers also surface from `read_artifact` when 
 |------|---------|----------|
 | `head` | Read first N lines | Previewing file structure |
 | `slice` | Extract line range | Reading specific sections |
-| `grep` | Regex search with context | Finding specific content |
+| `grep` | Regex or literal search with context | Finding specific content |
 | `schema` | Show structure with line ranges | Understanding file organization |
 | `item_schema` | Show keys across array items | Discovering array item fields |
 | `get_in` | Extract value at JSON path | Accessing specific nested data |
@@ -65,14 +65,14 @@ Use `slice` after `grep` or `schema` has identified the line range you need.
 
 ## grep
 
-Search a scratchpad file with a regex pattern. Returns matching lines with surrounding context.
+Search a scratchpad file for a pattern and return matching lines with surrounding context. The pattern is a case-sensitive regular expression. If the pattern is not valid regex, `grep` falls back to a literal (escaped) substring search instead of returning an error. This means you can paste a raw fragment such as `"metric": {` as the pattern without escaping it. To match case-insensitively, add an inline `(?i)` flag to a valid regex.
 
 **Parameters:**
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `file` | string | Yes | — | Scratchpad filename |
-| `pattern` | string | Yes | — | Regex pattern to search for |
+| `pattern` | string | Yes | — | Regex pattern to search for; falls back to a literal search if not valid regex |
 | `context` | integer | No | 3 | Number of context lines before and after each match |
 
 **Example:**
@@ -248,6 +248,10 @@ Read an entire scratchpad file.
 ```
 
 This tool may return a large amount of data. Prefer `head`, `slice`, `grep`, or `get_in` for targeted reading. Use `read` only when other tools cannot meet your needs and the file is small enough.
+
+## Exploring Non-JSON Files
+
+The JSON tools (`schema`, `item_schema`, `get_in`, and `iterate_over`) require valid JSON. If a file cannot be parsed as JSON, they return a message that points you to `read`, `head`, `grep`, or `slice` so you can explore it as text instead.
 
 ## Budget Behavior
 
