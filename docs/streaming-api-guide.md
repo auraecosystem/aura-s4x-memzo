@@ -969,6 +969,26 @@ Here are the files I found:
 
 The separator is automatically injected when text chunks resume after a `ToolResult` event.
 
+## Provider Errors
+
+When an upstream model provider returns an error mid-stream, AURA does not forward the raw provider error to clients by default. Instead, the stream carries a generic message. This keeps provider error bodies, which can echo request content, from reaching the client:
+
+```
+The upstream model provider (<model>) returned an error and the request could not be completed. Please try again or contact support if the issue persists.
+```
+
+Regardless of this setting, AURA always writes the full raw provider error to the server logs and OpenTelemetry traces, so you can diagnose failures without exposing detail to clients.
+
+For local development, use the `--debug-provider-errors` flag (env `AURA_DEBUG_PROVIDER_ERRORS`, default `false`) to surface the raw provider error to clients. When enabled, the client receives the raw upstream error verbatim:
+
+```
+The upstream model provider (<model>) returned an error: <raw provider error>
+```
+
+The surfaced detail is capped at 500 characters. Longer errors are truncated on a character boundary and marked with an ellipsis (…).
+
+> **Dev only.** Keep `--debug-provider-errors` off for public-facing deployments — provider error bodies can echo request content back to clients.
+
 ## Connection Behavior
 
 | Behavior | Description |
