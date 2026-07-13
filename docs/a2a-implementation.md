@@ -209,7 +209,7 @@ curl -s -X POST http://localhost:8080/a2a/v1/rpc \
 - **`A2A-Version` is optional** — when present on `/a2a/v1/rpc` requests, the version is validated. An unsupported value returns `-32009 Version not supported`. REST endpoints do not enforce the header.
 - **`messageId` and `role` are required** on the `Message` object — malformed bodies return `-32602 Invalid params`.
 - **Text-only parts** — the executor only accepts `text` parts; `file` and `data` parts return an error.
-- Tasks are stored in the `a2a-rs-server` in-memory `TaskStore` for the lifetime of the process. Use `GET /a2a/v1/tasks/{id}` or `GetTask` to poll after `message:send` returns.
+- Tasks live in the `a2a-rs-server` in-memory `TaskStore` for the lifetime of the process. After `message:send` returns, poll with `GET /a2a/v1/tasks/{id}` or `GetTask`. The store is per-process, so tasks are not shared across pods. A multi-replica deployment behind a load balancer cannot reliably serve the follow-up poll if it lands on a different pod. Making the task registry cross-pod is an accepted decision but is not implemented yet. See the ADR [Pluggable session storage for cross-pod state](adr/2026-07-08-session-storage.md) and its [design note](design/session-storage.md).
 - Request headers passed to `/a2a/v1/message:send` are forwarded to the agent's MCP connections (same `headers_from_request` mechanism as the OpenAI-compatible endpoint). This includes `x-aura-model`.
 - **`x-aura-model` is an Aura extension**, not part of the A2A spec. It selects the agent configuration when multiple configs are loaded — see [Model selection](#model-selection-x-aura-model).
 

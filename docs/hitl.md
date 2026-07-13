@@ -271,6 +271,10 @@ Expected behavior:
   the tool call.
 - Conversational approvals are in-process only. The parked approval must be
   resolved by the same server process that emitted `aura.approval_pending`.
-- Durable approval parking and cross-pod resume are not implemented yet.
+- Durable approval parking and cross-pod resume are not built yet. The accepted
+  ADR [Pluggable session storage for cross-pod state](adr/2026-07-08-session-storage.md)
+  records the plan to close this gap by keeping cross-pod session state behind
+  Aura-owned storage traits, with an in-process default. The companion
+  [design note](design/session-storage.md) has the details.
 - Webhook egress has no built-in authentication layer. Put auth, signing, or
   network controls in front of the webhook service.
