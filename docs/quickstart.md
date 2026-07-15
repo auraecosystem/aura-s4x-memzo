@@ -116,6 +116,8 @@ LLM_BASE_URL=http://host.docker.internal:8080/v1
 
 Also uncomment the `base_url` line in `quickstart.toml`. The `LLM_MODEL` value can be anything — llama-server ignores it and uses whatever model it was started with.
 
+> **Tool calls failing with `Unrecognized schema: true`?** Some MCP tools expose loosely-typed parameters, such as a `Dict[str, Any]` field, that render as the bare JSON Schema value `true`. llama-server's `--jinja` tool-calling builds a decoding grammar directly from the schema and rejects that shorthand. Keep `sanitize_schemas = true` (the default) in your `[mcp]` section. Aura normalizes these bare-boolean nodes into object schemas that llama.cpp accepts. Any backend that compiles a grammar from the tool schema is affected, so leave sanitization enabled when you serve tools to local models.
+
 ### Add MCP tool servers
 
 Uncomment the `[mcp]` section in `quickstart.toml` and point it at your MCP server:
