@@ -232,6 +232,26 @@ To run a single agent instead of orchestration, set `[orchestration].enabled = f
 
 For a fully self-contained orchestration example with a math MCP server, see the [Orchestration — Math MCP quickstart](../examples/quickstart-orchestration-math/README.md).
 
+### Wrap up before the turn-depth limit
+
+Each user turn allows up to `turn_depth` rounds of tool calls (default `5`). An agent that hits this limit mid-task fails outright instead of returning what it has gathered so far, so a long investigation can lose all its work. Two optional `[agent]` flags let the agent see an in-conversation warning as it nears the limit, so it can wrap up and return partial results:
+
+```toml
+[agent]
+turn_depth = 10
+nudge_last_turn = true       # on the final turn, tell the agent to deliver results now
+nudge_turns_remaining = 3    # start wrap-up notices when 3 or fewer turns remain
+```
+
+- `nudge_last_turn` (boolean, default `false`): on the agent's final turn, injects a notice telling it to return its results immediately rather than call more tools.
+- `nudge_turns_remaining` (integer, default unset): starts injecting wrap-up notices once this many turns or fewer remain before the limit. Leave it unset to disable wrap-up notices.
+
+The two flags are independent, so you can enable either, both, or neither. Both are off by default, which makes nudging opt-in. Set `nudge_turns_remaining` below `turn_depth` so the notices arrive while the agent still has turns left to act on them.
+
+The wording adapts to how the agent runs. A single agent is told to answer in text, while an orchestration worker is told to call its `submit_result` tool. In orchestration mode, workers inherit both flags from `[agent]`, and the coordinator is never nudged.
+
+> **Note:** Only output from MCP tools carries the nudge. A turn that calls no MCP tool, or that relies on Ollama fallback tool parsing, gets no notice that turn. This is an early, opt-in feature for reducing failures on tasks that routinely hit the turn-depth limit.
+
 ### Full configuration reference
 
 See [`examples/reference.toml`](../examples/reference.toml) for all available options.
