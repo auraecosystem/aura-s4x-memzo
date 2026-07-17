@@ -78,11 +78,23 @@ Workers
 
 The **Agent** line labels the model's role. It shows `coordinator` when the agent orchestrates workers, or `model` for a single-agent config with no workers.
 
-Workers are listed by name. When a worker overrides the coordinator's `[agent.llm]` model, the CLI annotates it with the model it runs, shown in parentheses after its description, for example `(gpt-4o-mini)`. A worker that inherits `[agent.llm]` has no annotation. Descriptions that are too wide for the terminal wrap onto continuation lines that hang-indent under the description text. An agent with no workers, or one that isn't running orchestration, shows no **Workers** block.
+Workers are listed by name. When a worker overrides the coordinator's `[agent.llm]` model, the CLI annotates it with the model it runs, shown in parentheses after its description, for example `(gpt-4o-mini)`. A worker that inherits `[agent.llm]` has no annotation. When a worker line is too wide for the terminal, the CLI wraps it to stay within the terminal width. On a roomy terminal, the description wraps onto continuation lines that hang-indent under the description text. When the worker's name is long enough that little room is left beside it, the name takes its own line and the description wraps beneath it under a small indent, so a long worker name never wraps into blank rows. An agent with no workers, or one that isn't running orchestration, shows no **Workers** block.
 
 Both backends populate the overview. Standalone mode reads the loaded TOML configs directly. HTTP mode fetches the overview from the server's `GET /aura/info` endpoint, then filters it to the selected agent. For the response shape, see the [Streaming API Guide](streaming-api-guide.md). The CLI makes this request on a best-effort basis with a short timeout, so a slow, unreachable, or older server without the endpoint never stalls REPL launch. In that case, the CLI simply omits the overview.
 
 The overview reflects the model you have selected. A single-config backend always shows its one agent. Otherwise, HTTP mode falls back to the server's default agent when no model is selected, and standalone mode shows no overview until you select one. When you switch models with `/model`, the CLI reprints the overview, so the **Agent** and **Workers** block always matches the active selection.
+
+### Startup Call-to-Action
+
+After the overview, the banner prints a single call-to-action line, and its wording depends on how the active agent is configured. When the agent reports no configured MCP servers, the CLI encourages you to connect one:
+
+> Set up an MCP server to connect AURA to your tools.
+
+When the agent has at least one MCP server configured, the CLI shows a generic prompt instead:
+
+> What should we work on?
+
+The CLI reads the agent's MCP server set the same way it reads the overview: from the loaded TOML config in standalone mode, and from the `GET /aura/info` endpoint in HTTP mode. An older server that doesn't report its MCP servers counts as unknown rather than empty, so the CLI shows the generic prompt instead of the setup nudge. The call-to-action prints only once at launch, and reprinting the overview with `/model` does not repeat it.
 
 ### Customizing the Banner
 
