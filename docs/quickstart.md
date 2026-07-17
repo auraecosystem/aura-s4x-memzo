@@ -48,6 +48,37 @@ It renders the coordinator's plan and worker activity as the response streams.
 
 **LibreChat first-time setup:** Create your user account on the signup page. The agent model is pre-configured as "Aura Orchestrator".
 
+### Install via script
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mezmo/aura/main/scripts/install.sh | bash
+```
+
+The script downloads pre-built binaries for your platform, verifies checksums when available, and installs them to `~/.local/bin`. It supports Linux and macOS on `amd64` and `arm64`, and works with whichever of `curl` or `wget` you have installed.
+
+On macOS, the script installs through Homebrew when the `brew` command is available, running `brew install mezmo/tap/aura` from Mezmo's tap. If Homebrew isn't installed, or you set `AURA_NO_BREW=1`, the script downloads the release binaries directly instead. The Homebrew formula always installs the latest version of both binaries, so requesting a specific `AURA_VERSION` or a single `AURA_COMPONENT` also falls back to a direct download. When it does, the script prints a short note explaining why. Linux always uses the direct download.
+
+Because the Homebrew path hands off to `brew`, it installs to Homebrew's own prefix and doesn't honor `AURA_INSTALL` or the checksum options. Set `AURA_NO_BREW=1` if you need those on macOS.
+
+You can customize the install with environment variables:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AURA_VERSION` | `latest` | Version to install (e.g. `1.2.0`); a leading `v` is stripped, so `v1.2.0` and `1.2.0` both work |
+| `AURA_INSTALL` | `~/.local/bin` | Install directory |
+| `AURA_COMPONENT` | `all` | Which binaries: `all`, `server`, or `cli` |
+| `AURA_NO_BREW` | `0` | macOS only: `1` to skip Homebrew and download the release binaries directly |
+| `AURA_REQUIRE_CHECKSUM` | `0` | `1` to fail when a release checksum is missing, `0` to warn and continue |
+| `AURA_CHECKSUMS` | — | Path to a local checksums file for verification |
+
+Install only the CLI to a custom directory:
+
+```bash
+AURA_INSTALL=/usr/local/bin AURA_COMPONENT=cli curl -fsSL https://raw.githubusercontent.com/mezmo/aura/main/scripts/install.sh | bash
+```
+
+**Manual download:** Pre-built `aura` (the CLI) and `aura-web-server` binaries are also published on the [GitHub Releases](https://github.com/mezmo/aura/releases) page, with builds for Linux (`linux-amd64` and `linux-arm64`) and macOS (`darwin-amd64` and `darwin-arm64`). Each asset name ends in a platform suffix. For example, the Apple Silicon CLI is `aura-darwin-arm64` and the server is `aura-web-server-darwin-arm64`. After downloading, make the file executable with `chmod +x`, and rename it if you want a shorter name such as `aura`. Each binary has a SHA-256 checksum in `checksums.txt`.
+
 ### Build the CLI from source
 
 Prefer to build locally instead of using the bundled binary? Connect to the quickstart server:
