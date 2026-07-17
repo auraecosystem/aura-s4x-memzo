@@ -140,6 +140,8 @@ Uncomment the `[[vector_stores]]` section in `quickstart.toml`. Options:
 - **Qdrant** (self-hosted): add a Qdrant instance to the compose file or point at an external one. Embeddings can be generated via OpenAI or AWS Bedrock.
 - **AWS Bedrock Knowledge Base** (managed): set `type = "bedrock_kb"` with a `knowledge_base_id` and `region`. No embedding model needed — the KB manages embeddings internally.
 
+For OpenAI embeddings, set an optional `base_url` in the store's `[vector_stores.embedding_model]` block to point at any OpenAI-compatible endpoint (Azure OpenAI, LiteLLM, vLLM, TEI, or Ollama's OpenAI-compatible server) instead of the OpenAI API; omit it to use OpenAI directly. This mirrors the `base_url` override on the OpenAI LLM provider.
+
 Registering a store under `[[vector_stores]]` only defines it — no agent can query it until you attach it. Add the store's `name` to a worker's `vector_stores` list (e.g. `vector_stores = ["docs"]`), or to `[orchestration].coordinator_vector_stores` to give the coordinator access.
 
 See [`examples/reference.toml`](../examples/reference.toml) for both.
